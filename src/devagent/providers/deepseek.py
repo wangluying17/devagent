@@ -16,7 +16,11 @@ class DeepSeekProvider:
 
         self.model = settings.model
 
-    def complete(self, messages, tools=None):
+    def complete( 
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+    ) -> dict:
         # build the model request
         request = {
             "model": self.model,
