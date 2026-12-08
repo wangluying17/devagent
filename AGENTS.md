@@ -2,12 +2,25 @@
 
 ## Project Goal
 
-Build an extensible agent runtime for autonomous
-software engineering.
+Build a reusable and extensible agent runtime
+for autonomous task execution.
 
-The project focuses on agent execution, tool calling,
-MCP, context engineering, memory, sandboxing,
-and evaluation.
+The project includes two application domains:
+
+- coding agent for software engineering automation
+- career agent for job matching and application assistance
+
+## Core Design Principles
+
+- separate agent runtime from business logic
+- keep model providers interchangeable
+- implement a unified tool interface
+- support dynamic tool and skill discovery
+- prioritize reliability, security and extensibility
+- evaluate performance through reproducible experiments
+- never fabricate personal information
+- require human approval before external submissions
+- never commit private profiles or credentials
 
 ## Coding Standards
 
