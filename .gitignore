@@ -6,6 +6,30 @@ __pycache__/
 # C extensions
 *.so
 
+# python cache
+__pycache__/
+*.pyc
+
+# test cache
+.pytest_cache/
+.coverage
+htmlcov/
+
+# build artifacts
+build/
+dist/
+*.egg-info/
+
+# local files
+.DS_Store
+.vscode/
+
+# runtime data
+logs/
+workspaces/
+*.db
+*.sqlite3
+
 # Distribution / packaging
 .Python
 build/
@@ -151,6 +175,8 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+!.env.example
 .envrc
 .venv
 env/
