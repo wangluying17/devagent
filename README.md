@@ -4,100 +4,164 @@ An extensible agent runtime for autonomous task execution.
 
 ## Overview
 
-DevAgent is an open-source project designed to enable
+DevAgent is an open-source agent runtime designed to enable
 large language models to execute complex tasks through
-a reusable and controlled agent runtime.
+a reusable, extensible, and controlled execution framework.
 
-The project focuses on:
+The project separates agent infrastructure from
+domain-specific business logic.
 
-- autonomous agent execution
-- function calling and MCP integration
-- dynamic skill discovery
-- context engineering and memory
-- task persistence and recovery
-- secure execution and human approval
-- evaluation and observability
+Two planned applications demonstrate the extensibility
+of the runtime:
 
-## Planned Applications
+- Coding Agent: software engineering automation
+- Career Agent: job matching and application assistance
 
-### Coding Agent
+## Current Features
 
-- repository analysis
-- automated bug fixing
-- test execution
-- feedback-driven self-correction
+### Core Agent Runtime
 
-### Career Agent
+- Provider-independent model interface
+- DeepSeek API integration
+- Autonomous multi-step agent loop
+- Function calling and structured tool feedback
+- Unified tool registration and dispatch
+- Pydantic-based argument validation
+- Maximum execution step limits
+- Tool execution history
 
-- job description analysis
-- candidate-job matching
-- grounded application content generation
-- browser-based form filling
-- human approval and application tracking
+### Workspace Tools
 
-## Design Goal
+- Workspace-restricted file listing
+- Source code and document reading
+- Path traversal prevention
+- Symbolic link rejection
+- File size and type restrictions
 
-Separate agent infrastructure from domain-specific
-business logic, allowing different applications
-to reuse the same execution framework.
+### Command-Line Interface
 
-## Development Status
+- Natural language task execution
+- Configurable workspace
+- Configurable model round budget
+- Execution statistics
+- Structured error handling
 
-The project is currently under active development.
+## Architecture
 
-## Roadmap
+```text
+CLI
+ |
+Agent Runtime
+ |
+ +-- Model Provider
+ |
+ +-- Tool Registry
+       |
+       +-- FileSystemTools
+```
 
-- [x] project initialization
-- [x] command-line interface
-- [x] basic automated testing
-- [ ] LLM provider integration
-- [ ] function calling
-- [ ] autonomous agent loop
-- [ ] tool registry
-- [ ] MCP client and server
-- [ ] dynamic skill loading
-- [ ] context engineering
-- [ ] memory and checkpointing
-- [ ] sandboxed execution
-- [ ] multi-agent orchestration
-- [ ] evaluation and observability
+The runtime interacts with model providers through
+a shared protocol and executes registered tools
+through a unified interface.
 
-## Technology Stack
+## Installation
 
-Current:
+Requirements:
 
-- Python
-- Pytest
-- Git
+- Python 3.11+
+- A DeepSeek API key
 
-Planned:
+```bash
+git clone https://github.com/wangluying17/devagent.git
+cd devagent
 
-- DeepSeek API
-- MCP
-- LangGraph
-- SQLite
-- FAISS
-- Docker
-- Langfuse
+python3 -m venv .venv
+source .venv/bin/activate
+
+python -m pip install -e ".[dev]"
+```
+
+## Configuration
+
+Create a local environment configuration file:
+
+```bash
+cp .env.example .env
+```
+
+Set your DeepSeek API key in the `.env` file.
+
+Never commit API keys or private configuration files.
 
 ## Quick Start
 
-Requires Python 3.11 or above.
+Inspect the example calculator project:
 
-    git clone https://github.com/wangluying17/devagent.git
-    cd devagent
+```bash
+devagent "Find arithmetic bugs" --workspace examples/calculator
+```
 
-    python3.11 -m venv .venv
-    source .venv/bin/activate
+Configure the execution budget:
 
-    python -m pip install -e ".[dev]"
+```bash
+devagent "Inspect source code" --workspace examples/calculator --max-steps 5
+```
 
-    devagent "Inspect the main.py file"
+Run the function calling smoke test:
+
+```bash
+python scripts/smoke_function_calling.py
+```
+
+Run the autonomous agent smoke test:
+
+```bash
+python scripts/smoke_agent_loop.py
+```
 
 ## Testing
 
-    python -m pytest -v
+```bash
+python -m pytest -v
+```
+
+Current automated test suite:
+
+| Module | Tests |
+| --- | ---: |
+| Tool Registry | 10 |
+| Agent Runtime | 7 |
+| CLI Integration | 7 |
+| Total | 24 |
+
+The automated tests use deterministic model responses
+and do not require external API calls.
+
+## Development Roadmap
+
+- [x] Phase 0: Project Initialization
+- [x] Phase 1: Core Agent Runtime
+- [ ] Phase 2: MCP and Skills
+- [ ] Phase 3: Context Engineering
+- [ ] Phase 4: Memory and Checkpoint Recovery
+- [ ] Phase 5: Coding Agent
+- [ ] Phase 6: Career Agent and Browser Automation
+- [ ] Phase 7: Multi-Agent Orchestration
+- [ ] Phase 8: Evaluation and Observability
+- [ ] Phase 9: Open-Source Release
+
+## Security and Limitations
+
+The current version provides read-only workspace tools
+with application-level path validation.
+
+It does not yet support isolated code execution,
+autonomous code modification, browser automation,
+persistent memory, or production-grade sandboxing.
+
+Future application workflows will require explicit
+human approval for external submissions.
 
 ## License
 
-MIT License.
+MIT License
