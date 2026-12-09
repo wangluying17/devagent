@@ -138,3 +138,49 @@ The results do not establish general retrieval performance.
 
 Latency measurements are based on a small number of queries
 and should not be interpreted as statistically robust estimates.
+
+## Context Budget Evaluation
+
+### Configuration
+
+- Corpus: 26 files and 128 chunks
+- Evaluation queries: 6
+- Retrieval method: BM25 + Embedding + RRF
+- Retrieved candidates: 10
+- Total token budget: 12000
+- Reserved output tokens: 2048
+- Maximum context tokens: 3500
+- Maximum selected chunks: 8
+- Maximum chunks per symbol: 2
+
+### Results
+
+| Metric | Baseline | Budget Managed |
+| --- | ---: | ---: |
+| Mean estimated input tokens | 5292.83 | 3866.33 |
+| Target coverage | 5/6 | 5/6 |
+| Target coverage rate | 83.33% | 83.33% |
+
+Estimated input reduction: 26.95%.
+
+### Findings
+
+- Context selection reduced estimated input length.
+- All five previously retrieved target symbols were retained.
+- Diversity-aware selection reduced redundant evidence.
+- Oversized mandatory input was successfully rejected.
+- The Chinese execution-limit query remained unsuccessful.
+
+### Validation
+
+- 136 automated tests passed.
+- Context budgeting smoke tests passed.
+- Dependency integrity check passed.
+
+### Limitations
+
+Token counts are based on a UTF-8 estimator rather
+than actual model API usage.
+
+Target coverage is measured at symbol level and does
+not establish final task accuracy or evidence completeness.
