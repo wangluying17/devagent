@@ -1,75 +1,103 @@
 # DevAgent
 
-An extensible agent runtime for autonomous task execution.
+An extensible agent runtime for autonomous task execution,
+powered by MCP, dynamic skills, and a custom agent harness.
+
+[![CI](https://github.com/wangluying17/devagent/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/wangluying17/devagent/actions/workflows/ci.yml)
 
 ## Overview
 
-DevAgent is an open-source agent runtime designed to enable
-large language models to execute complex tasks through
-a reusable, extensible, and controlled execution framework.
+DevAgent is an open-source agent execution framework that
+separates model inference, task orchestration, tool execution,
+context management, and domain-specific skills.
 
-The project separates agent infrastructure from
-domain-specific business logic.
-
-Two planned applications demonstrate the extensibility
-of the runtime:
+The project aims to provide reusable infrastructure for
+multiple agent applications, including:
 
 - Coding Agent: software engineering automation
 - Career Agent: job matching and application assistance
 
-## Current Features
+Both applications currently support read-only analysis
+through a shared agent runtime.
+
+## Features
 
 ### Core Agent Runtime
 
 - Provider-independent model interface
 - DeepSeek API integration
-- Autonomous multi-step agent loop
+- Custom autonomous multi-step execution loop
 - Function calling and structured tool feedback
-- Unified tool registration and dispatch
-- Pydantic-based argument validation
-- Maximum execution step limits
+- Configurable execution budgets
 - Tool execution history
+- Dependency injection and protocol-based abstraction
 
-### Workspace Tools
+### MCP Integration
 
-- Workspace-restricted file listing
-- Source code and document reading
-- Path traversal prevention
-- Symbolic link rejection
-- File size and type restrictions
+- Custom filesystem MCP server
+- Reusable configuration-driven MCP client
+- Standard stdio communication
+- Dynamic tool discovery and pagination
+- Connection lifecycle management
+- Request timeout configuration
 
-### Command-Line Interface
+### Unified Tool Execution
 
-- Natural language task execution
-- Configurable workspace
-- Configurable model round budget
-- Execution statistics
-- Structured error handling
+- Local and MCP tool adapters
+- MCP-to-function-calling schema transformation
+- Namespaced tool registration
+- Tool collision detection
+- Explicit tool allowlists
+- Pydantic and JSON Schema validation
+- Synchronous-to-asynchronous thread bridging
+- Structured tool result normalization
+
+### Dynamic Skills Engine
+
+- SKILL.md-based skill definitions
+- YAML metadata validation
+- Dynamic skill discovery
+- Progressive disclosure of skill instructions
+- Multilingual keyword-based routing
+- Explicit and automatic skill activation
+- Ambiguous routing fallback
+
+### Agent Harness
+
+- Unified task orchestration
+- System prompt composition
+- Local and MCP execution modes
+- Shared coding and career analysis workflows
+- Task-level resource lifecycle management
 
 ## Architecture
 
-```text
-CLI
- |
-Agent Runtime
- |
- +-- Model Provider
- |
- +-- Tool Registry
-       |
-       +-- FileSystemTools
+```mermaid
+flowchart TD
+    U[User Task] --> CLI[CLI]
+    CLI --> H[Agent Harness]
+    H --> S[Skills Engine]
+    S --> D[Skill Discovery]
+    D --> R[Skill Routing]
+    R --> ACT[Skill Activation]
+    ACT --> P[Prompt Composition]
+    P --> A[Agent Runtime]
+    H --> A
+    A <--> L[Model Provider]
+    A <--> T[Unified Tool Adapter]
+    T --> LT[Local Tools]
+    T --> MC[MCP Client]
+    MC <--> MS[MCP Server]
+    LT --> W[Workspace]
+    MS --> W
 ```
-
-The runtime interacts with model providers through
-a shared protocol and executes registered tools
-through a unified interface.
 
 ## Installation
 
 Requirements:
 
-- Python 3.11+
-- A DeepSeek API key
+- Python 3.11 or later
+- A DeepSeek API key for real model execution
 
 ```bash
 git clone https://github.com/wangluying17/devagent.git
@@ -83,46 +111,109 @@ python -m pip install -e ".[dev]"
 
 ## Configuration
 
-Create a local environment configuration file:
-
 ```bash
 cp .env.example .env
 ```
 
-Set your DeepSeek API key in the `.env` file.
+Configure your DeepSeek API key in `.env`.
 
-Never commit API keys or private configuration files.
+Never commit API keys, private credentials, or personal data.
 
 ## Quick Start
 
-Inspect the example calculator project:
+Run the following commands from the DevAgent repository root.
+
+### List Available Skills
+
+```bash
+devagent --list-skills
+```
+
+### Local Tool Execution
 
 ```bash
 devagent "Find arithmetic bugs" --workspace examples/calculator
 ```
 
-Configure the execution budget:
+### MCP Tool Execution
 
 ```bash
-devagent "Inspect source code" --workspace examples/calculator --max-steps 5
+devagent "Inspect source code" --workspace examples/calculator --mcp
 ```
 
-Run the function calling smoke test:
+### Explicit Skill Activation
 
 ```bash
-python scripts/smoke_function_calling.py
+devagent "Find arithmetic bugs" \
+  --workspace examples/calculator \
+  --skill code-reviewer
 ```
 
-Run the autonomous agent smoke test:
+### Automatic Skill Selection
 
 ```bash
-python scripts/smoke_agent_loop.py
+devagent "Review code and find bugs" \
+  --workspace examples/calculator \
+  --mcp \
+  --auto-skill
+```
+
+### Career Analysis
+
+```bash
+devagent "Analyze resume and job description matching" \
+  --workspace examples/career \
+  --mcp \
+  --auto-skill
+```
+
+The career example uses fictional candidate profiles and
+job descriptions.
+
+## Built-in Skills
+
+| Skill | Purpose |
+| --- | --- |
+| code-reviewer | Evidence-based source code review |
+| bug-fixer | Defect diagnosis and repair recommendations |
+| job-matcher | Candidate-to-job matching analysis |
+
+New skills can be added by creating a skill directory
+containing a valid SKILL.md file.
+
+## Project Structure
+
+```text
+devagent/
+├── .github/workflows/
+├── docs/
+├── examples/
+│   ├── calculator/
+│   └── career/
+├── scripts/
+├── skills/
+├── src/devagent/
+│   ├── mcp/
+│   │   ├── servers/
+│   │   ├── adapter.py
+│   │   └── client.py
+│   ├── providers/
+│   ├── runtime/
+│   │   ├── harness.py
+│   │   └── loop.py
+│   ├── skills/
+│   ├── tools/
+│   ├── cli.py
+│   └── config.py
+├── tests/
+└── pyproject.toml
 ```
 
 ## Testing
 
 ```bash
 python -m pytest -v
+python -m pip check
 ```
 
 Current automated test suite:
@@ -132,35 +223,52 @@ Current automated test suite:
 | Tool Registry | 10 |
 | Agent Runtime | 7 |
 | CLI Integration | 7 |
-| Total | 24 |
+| MCP Client | 6 |
+| MCP Adapter | 10 |
+| Skills Engine | 13 |
+| Harness Integration | 11 |
+| Total | 64 |
 
-The automated tests use deterministic model responses
-and do not require external API calls.
+Automated tests use deterministic model responses and
+real local MCP communication without requiring LLM API keys.
 
-## Development Roadmap
+## Continuous Integration
 
-- [x] Phase 0: Project Initialization
-- [x] Phase 1: Core Agent Runtime
-- [ ] Phase 2: MCP and Skills
-- [ ] Phase 3: Context Engineering
-- [ ] Phase 4: Memory and Checkpoint Recovery
-- [ ] Phase 5: Coding Agent
-- [ ] Phase 6: Career Agent and Browser Automation
-- [ ] Phase 7: Multi-Agent Orchestration
-- [ ] Phase 8: Evaluation and Observability
-- [ ] Phase 9: Open-Source Release
+GitHub Actions runs dependency checks, syntax checks,
+automated tests, and local smoke tests on macOS and Ubuntu
+with Python 3.11.
 
 ## Security and Limitations
 
-The current version provides read-only workspace tools
-with application-level path validation.
+- Workspace-restricted read-only filesystem tools.
+- Explicit MCP tool allowlists.
+- Structured tool argument validation.
+- Trusted local skill directories.
+- No automatic external submissions.
+- No autonomous code modification or execution sandbox.
+- No persistent memory or checkpoint recovery.
 
-It does not yet support isolated code execution,
-autonomous code modification, browser automation,
-persistent memory, or production-grade sandboxing.
+Current filesystem restrictions are application-level
+controls rather than operating-system-level isolation.
 
-Future application workflows will require explicit
-human approval for external submissions.
+Only launch trusted MCP servers and load reviewed skills.
+Do not use an untrusted repository as a skill directory.
+
+The current skill selector uses deterministic keyword
+matching rather than semantic retrieval.
+
+## Roadmap
+
+- [x] Phase 0: Project Initialization
+- [x] Phase 1: Core Agent Runtime
+- [x] Phase 2: MCP and Dynamic Skills
+- [ ] Phase 3: Context Engineering
+- [ ] Phase 4: Memory and Checkpoint Recovery
+- [ ] Phase 5: Coding Agent
+- [ ] Phase 6: Career Agent
+- [ ] Phase 7: Multi-Agent Orchestration
+- [ ] Phase 8: Evaluation and Observability
+- [ ] Phase 9: Open-Source Release
 
 ## License
 

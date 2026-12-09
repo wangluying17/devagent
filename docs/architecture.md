@@ -107,3 +107,118 @@ without external API dependencies.
 - Playwright browser automation
 - Multi-agent orchestration
 - Evaluation and observability
+
+## Phase 2: MCP and Dynamic Skills
+
+### Agent Harness
+
+The harness acts as the composition and orchestration layer.
+It resolves task-specific skills, builds the system prompt,
+configures tool execution, and manages task-level resources.
+
+The core agent loop remains independent of concrete model
+providers, skill implementations, and MCP servers.
+
+### MCP Client
+
+The reusable MCP client manages stdio subprocesses,
+protocol initialization, request timeouts, and connection
+lifecycles.
+
+Tool discovery supports pagination and repeated cursor
+detection.
+
+### Unified Tool Adapter
+
+The adapter exposes local and MCP tools through the shared
+ToolExecutor protocol.
+
+Responsibilities:
+
+- schema transformation
+- tool namespacing
+- collision detection
+- explicit tool authorization
+- JSON Schema validation
+- result normalization
+- synchronous-to-asynchronous execution bridging
+
+### Synchronous and Asynchronous Interoperability
+
+The existing synchronous agent runtime runs inside an
+AnyIO worker thread.
+
+MCP sessions remain in the asynchronous event loop.
+The adapter uses AnyIO's thread bridge to dispatch MCP
+requests without recreating a connection for each call.
+
+```mermaid
+sequenceDiagram
+    participant H as Harness
+    participant A as Agent Worker
+    participant T as Tool Adapter
+    participant C as MCP Client
+    participant S as MCP Server
+
+    H->>C: Initialize connection
+    C->>S: Discover tools
+    S-->>C: Tool schemas
+    H->>A: Run task
+    A->>T: Execute tool
+    T->>C: Dispatch asynchronous request
+    C->>S: Call tool
+    S-->>C: Tool result
+    C-->>T: MCP result
+    T-->>A: Normalized JSON
+    A-->>H: Execution result
+    H->>C: Close connection
+```
+
+### Dynamic Skills Engine
+
+Skill discovery reads metadata from SKILL.md files.
+The selector ranks skills using deterministic keyword
+matching.
+
+Only the selected skill's complete instructions are loaded
+and added to the system prompt.
+
+This implements metadata-level progressive disclosure.
+
+### Trust Boundaries
+
+Workspace documents and tool results are untrusted task data.
+Skill instructions must come from trusted, reviewed sources.
+
+Skills cannot grant new tool permissions.
+
+Tool allowlists restrict model-accessible tools but do not
+sandbox the MCP server process itself.
+
+### Testing Strategy
+
+The testing strategy combines:
+
+- deterministic unit tests
+- fake model providers
+- simulated MCP pagination
+- real local MCP subprocess integration
+- CLI integration tests
+- real model smoke tests
+- cross-platform continuous integration
+
+### Current Limitations
+
+- stdio transport only
+- single filesystem server in the CLI harness
+- keyword-based single-skill routing
+- no persistent execution state
+- no operating-system-level sandbox
+- no independent token budget
+- no multimodal MCP result processing
+
+### Next Phase
+
+Phase 3 introduces context engineering, including source
+code indexing, retrieval, context selection, token budgeting,
+and context compression.
