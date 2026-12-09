@@ -1,7 +1,5 @@
 from typing import Protocol
 
-from devagent.tools.registry import ToolRegistry
-
 
 class ModelProvider(Protocol):
 
@@ -11,7 +9,17 @@ class ModelProvider(Protocol):
         tools: list[dict] | None = None,
     ) -> dict:
         ...
+class ToolExecutor(Protocol):
 
+    def schemas(self) -> list[dict]:
+        ...
+
+    def execute(
+        self,
+        name: str,
+        arguments: str,
+    ) -> str:
+        ...
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an autonomous task execution agent. "
@@ -28,7 +36,7 @@ class Agent:
     def __init__(
         self,
         provider: ModelProvider,
-        registry: ToolRegistry,
+        registry: ToolExecutor,
         max_steps: int = 8,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     ):
