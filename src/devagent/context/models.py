@@ -44,3 +44,9 @@ class RepositoryIndex:
     def chunk_count(self) -> int:
 
         return len(self.chunks)
+
+@dataclass(frozen=True)
+class RetrievalHit:
+
+    chunk: CodeChunk
+    score: float
