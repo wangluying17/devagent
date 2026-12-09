@@ -1,5 +1,20 @@
 from typing import Protocol
 
+from devagent.context.engine import (
+    ContextEngine,
+    ContextInfo,
+)
+
+from devagent.context.token_counter import (
+    Utf8TokenEstimator,
+    count_request_tokens,
+)
+
+from devagent.runtime.metrics import (
+    TokenUsage,
+    RoundMetrics,
+)
+
 
 class ModelProvider(Protocol):
 
@@ -9,6 +24,8 @@ class ModelProvider(Protocol):
         tools: list[dict] | None = None,
     ) -> dict:
         ...
+
+
 class ToolExecutor(Protocol):
 
     def schemas(self) -> list[dict]:
@@ -20,6 +37,7 @@ class ToolExecutor(Protocol):
         arguments: str,
     ) -> str:
         ...
+
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an autonomous task execution agent. "
@@ -39,30 +57,43 @@ class Agent:
         registry: ToolExecutor,
         max_steps: int = 8,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        context_engine: ContextEngine | None = None,
     ):
 
         if max_steps <= 0:
-            raise ValueError("max_steps must be greater than zero")
+
+            raise ValueError(
+                "max_steps must be greater than zero"
+            )
 
         self.provider = provider
         self.registry = registry
         self.max_steps = max_steps
         self.system_prompt = system_prompt
+        self.context_engine = context_engine
 
         self.steps = 0
         self.tool_history: list[str] = []
 
+        self.context_info: ContextInfo | None = None
+
+        self.round_metrics: list[RoundMetrics] = []
+
     def run(self, task: str) -> str:
 
-        # validate the user task
         if not task.strip():
-            raise ValueError("Task cannot be empty")
 
-        # reset execution state for each task
+            raise ValueError(
+                "Task cannot be empty"
+            )
+
+        # reset task-level execution state
         self.steps = 0
         self.tool_history = []
+        self.context_info = None
+        self.round_metrics = []
 
-        # initialize conversation messages
+        # maintain the original execution history
         messages = [
             {
                 "role": "system",
@@ -76,42 +107,129 @@ class Agent:
 
         schemas = self.registry.schemas()
 
-        # execute the agent loop
+        initial_messages = None
+
+        # retrieve and pack initial workspace evidence
+        if self.context_engine is not None:
+
+            packed, info = (
+                self.context_engine.prepare(
+                    messages,
+                    schemas,
+                )
+            )
+
+            initial_messages = packed.messages
+
+            self.context_info = info
+
         for step in range(self.max_steps):
+
+            if self.context_engine is not None:
+
+                # combine initial evidence with raw execution history
+                context_input = [
+                    *initial_messages,
+                    *messages[2:],
+                ]
+
+                # compact history without changing raw messages
+                compressed = (
+                    self.context_engine.compressor.compress(
+                        context_input,
+                        schemas,
+                    )
+                )
+
+                model_messages = compressed.messages
+
+                raw_tokens = compressed.original_tokens
+
+                input_tokens = (
+                    compressed.compressed_tokens
+                )
+
+                compacted_results = (
+                    compressed.compacted_results
+                )
+
+            else:
+
+                # preserve the original execution mode
+                model_messages = messages
+
+                raw_tokens = count_request_tokens(
+                    messages,
+                    schemas,
+                    Utf8TokenEstimator(),
+                )
+
+                input_tokens = raw_tokens
+
+                compacted_results = 0
 
             self.steps = step + 1
 
+            # invoke the model only after context validation
             response = self.provider.complete(
-                messages,
+                model_messages,
                 tools=schemas,
             )
 
-            # preserve the assistant response
+            # collect optional provider usage
+            usage = getattr(
+                self.provider,
+                "last_usage",
+                None,
+            )
+
+            if not isinstance(usage, TokenUsage):
+                usage = None
+
+            self.round_metrics.append(
+                RoundMetrics(
+                    round_number=self.steps,
+                    estimated_raw_tokens=raw_tokens,
+                    estimated_input_tokens=input_tokens,
+                    compacted_results=compacted_results,
+                    usage=usage,
+                )
+            )
+
+            # preserve the original model response
             messages.append(response)
 
-            tool_calls = response.get("tool_calls") or []
+            tool_calls = (
+                response.get("tool_calls")
+                or []
+            )
 
-            # return the final answer if no tools are requested
             if not tool_calls:
 
                 content = response.get("content")
 
-                if not isinstance(content, str) or not content.strip():
+                if (
+                    not isinstance(content, str)
+                    or not content.strip()
+                ):
+
                     raise RuntimeError(
                         "Model returned an empty response"
                     )
 
                 return content
 
-            # reserve a model round for processing tool results
+            # avoid executing tools without a remaining model round
             if self.steps >= self.max_steps:
                 break
 
-            # execute all requested tools
             for call in tool_calls:
 
                 name = call["function"]["name"]
-                arguments = call["function"]["arguments"]
+
+                arguments = (
+                    call["function"]["arguments"]
+                )
 
                 result = self.registry.execute(
                     name,
@@ -120,14 +238,14 @@ class Agent:
 
                 self.tool_history.append(name)
 
-                # append the tool result to the conversation
+                # keep complete tool results in raw history
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call["id"],
                     "content": result,
                 })
 
-        # terminate when the execution budget is exhausted
         raise RuntimeError(
-            f"Agent exceeded maximum steps: {self.max_steps}"
+            f"Agent exceeded maximum steps: "
+            f"{self.max_steps}"
         )

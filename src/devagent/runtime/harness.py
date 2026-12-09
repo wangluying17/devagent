@@ -1,5 +1,10 @@
 import sys
+from devagent.context.engine import (
+    ContextEngine,
+    ContextInfo,
+)
 
+from devagent.runtime.metrics import RoundMetrics
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +32,10 @@ class ExecutionResult:
     answer: str
     steps: int
     tool_history: list[str]
+
+    context_info: ContextInfo | None = None
+
+    round_metrics: tuple[RoundMetrics, ...] = ()
 
 
 def resolve_skill(
@@ -98,14 +107,15 @@ def run_local_agent(
     task: str,
     max_steps: int,
     system_prompt: str,
+    context_engine: ContextEngine | None = None,
 ) -> ExecutionResult:
 
-    # initialize the existing agent runtime
     agent = Agent(
         provider=provider,
         registry=registry,
         max_steps=max_steps,
         system_prompt=system_prompt,
+        context_engine=context_engine,
     )
 
     answer = agent.run(task)
@@ -114,6 +124,10 @@ def run_local_agent(
         answer=answer,
         steps=agent.steps,
         tool_history=list(agent.tool_history),
+        context_info=agent.context_info,
+        round_metrics=tuple(
+            agent.round_metrics
+        ),
     )
 
 
@@ -123,9 +137,9 @@ async def run_mcp_agent(
     task: str,
     max_steps: int,
     system_prompt: str,
+    context_engine: ContextEngine | None = None,
 ) -> ExecutionResult:
 
-    # configure the trusted filesystem server
     workspace = Path(workspace).resolve()
 
     config = MCPServerConfig(
@@ -141,12 +155,10 @@ async def run_mcp_agent(
 
     client = MCPClient(config)
 
-    # expose only mcp tools in mcp mode
     registry = UnifiedToolRegistry(
         ToolRegistry()
     )
 
-    # keep the connection alive for the entire task
     async with client.connect() as connection:
 
         await registry.add_connection(
@@ -157,7 +169,6 @@ async def run_mcp_agent(
             },
         )
 
-        # run the synchronous runtime in a worker thread
         return await to_thread.run_sync(
             run_local_agent,
             provider,
@@ -165,4 +176,5 @@ async def run_mcp_agent(
             task,
             max_steps,
             system_prompt,
+            context_engine,
         )

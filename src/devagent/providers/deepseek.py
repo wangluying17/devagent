@@ -1,5 +1,5 @@
 from openai import OpenAI
-
+from devagent.runtime.metrics import TokenUsage
 from devagent.config import Settings
 
 
@@ -13,7 +13,7 @@ class DeepSeekProvider:
             timeout=60.0,
             max_retries=1
         )
-
+        self.last_usage: TokenUsage | None = None
         self.model = settings.model
 
     def complete( 
@@ -21,6 +21,8 @@ class DeepSeekProvider:
         messages: list[dict],
         tools: list[dict] | None = None,
     ) -> dict:
+        # reset usage before each model request
+        self.last_usage = None
         # build the model request
         request = {
             "model": self.model,
@@ -40,6 +42,10 @@ class DeepSeekProvider:
 
         response = self.client.chat.completions.create(
             **request
+        )
+        # retain usage separately from model messages
+        self.last_usage = TokenUsage.from_response(
+            response
         )
 
         choice = response.choices[0]

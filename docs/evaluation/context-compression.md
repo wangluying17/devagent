@@ -15,11 +15,25 @@
 
 | Round | Original Estimated Tokens | Compressed Estimated Tokens | Reduction |
 | --- | ---: | ---: | ---: |
-| 1 | Pending | Pending | Pending |
-| 2 | Pending | Pending | Pending |
-| 3 | Pending | Pending | Pending |
-| 4 | Pending | Pending | Pending |
-| 5 | Pending | Pending | Pending |
+| 1 | 5141 | 5141 | 0.00% |
+| 2 | 10026 | 5562 | 44.52% |
+| 3 | 14911 | 5984 | 59.87% |
+| 4 | 19796 | 6405 | 67.64% |
+| 5 | 24681 | 6827 | 72.34% |
+
+The estimated cumulative input decreased from
+74555 to 29919 tokens across five simulated rounds.
+
+All compressed requests remained within the
+9952-token estimated input budget.
+
+## Validation
+
+- 148 automated tests passed.
+- All compression smoke tests passed.
+- Dependency integrity check passed.
+- Original execution history remained unchanged.
+- Tool-call pairing and recent results were preserved.
 
 ## Integrity Checks
 
