@@ -54,3 +54,43 @@ with a single labeled target symbol per query.
 
 These results are preliminary and should not be treated
 as evidence of general retrieval performance.
+
+## Semantic Retrieval Results
+
+### Configuration
+
+- Model: intfloat/multilingual-e5-small
+- Revision: 0a1c1d9ee03224db176563ffcfbc3bbc38f35266
+- Embedding dimension: 384
+- Device: CPU
+- Batch size: 16
+- Similarity: cosine similarity
+- Corpus: same frozen snapshot of 128 chunks
+- Evaluation queries: 6
+- Top-K: 3
+
+### Comparison
+
+| Method | Hit@3 | MRR@3 | P50 Latency (ms) | Build Time (s) |
+| --- | ---: | ---: | ---: | ---: |
+| BM25 | 66.67% | 0.4444 | 0.057 | 0.006 |
+| Embedding | 66.67% | 0.4722 | 8.318 | 2.166 |
+
+### Findings
+
+- Semantic retrieval improved MRR by approximately 6.25%.
+- Hit@3 remained unchanged at 66.67%.
+- The file-reading target improved from rank 3 to rank 2.
+- Both retrievers missed the labeled execution-limit target
+  for the English and Chinese benchmark queries.
+- Semantic retrieval introduced additional inference latency.
+- Model loading took 3.873 seconds during the benchmark.
+
+### Validation
+
+- 109 automated tests passed.
+- Real embedding inference and vector search passed.
+- Dependency integrity check passed.
+
+These results represent a small development benchmark
+rather than a general retrieval performance guarantee.

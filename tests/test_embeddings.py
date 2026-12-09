@@ -23,8 +23,7 @@ def test_e5_provider_encoding(monkeypatch):
 
             self.calls = []
 
-        def get_sentence_embedding_dimension(self):
-
+        def get_embedding_dimension(self):
             return 384
 
         def encode(self, texts, **kwargs):

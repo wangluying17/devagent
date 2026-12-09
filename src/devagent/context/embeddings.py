@@ -67,7 +67,7 @@ class E5EmbeddingProvider:
         )
 
         self.dimension = (
-            self.model.get_sentence_embedding_dimension()
+            self.model.get_embedding_dimension()
         )
 
         # explicitly enforce the supported input length

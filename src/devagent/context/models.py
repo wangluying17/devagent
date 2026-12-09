@@ -50,3 +50,4 @@ class RetrievalHit:
 
     chunk: CodeChunk
     score: float
+    source_ranks: tuple[tuple[str, int], ...] = ()
