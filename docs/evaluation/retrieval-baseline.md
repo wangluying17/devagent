@@ -94,3 +94,47 @@ as evidence of general retrieval performance.
 
 These results represent a small development benchmark
 rather than a general retrieval performance guarantee.
+
+## Hybrid Retrieval Results
+
+### Configuration
+
+- Corpus: 26 files and 128 chunks
+- Evaluation queries: 6
+- Top-K: 3
+- Candidate-K: 10
+- RRF-K: 60
+- Fusion weights: equal
+- Deduplication: chunk ID
+
+### Comparison
+
+| Method | Hit@3 | MRR@3 | P50 Latency (ms) | Build Time (s) |
+| --- | ---: | ---: | ---: | ---: |
+| BM25 | 66.67% | 0.4444 | 0.064 | 0.006 |
+| Embedding | 66.67% | 0.4722 | 8.363 | 1.921 |
+| Hybrid | 83.33% | 0.5278 | 8.156 | 1.926 |
+
+### Findings
+
+- Hybrid retrieval increased Hit@3 by 16.67 percentage points.
+- MRR@3 improved by 18.75% relative to BM25.
+- The number of successfully retrieved targets increased from 4 to 5.
+- Agent.run was ranked fourth by both individual retrievers
+  but reached third place after reciprocal rank fusion.
+- The Chinese execution-limit query remained unsuccessful.
+- Multiple chunks from the same symbol may occupy retrieval slots.
+
+### Validation
+
+- 121 automated tests passed.
+- Real hybrid retrieval smoke tests passed.
+- Dependency integrity check passed.
+
+### Limitations
+
+The benchmark contains only six development queries.
+The results do not establish general retrieval performance.
+
+Latency measurements are based on a small number of queries
+and should not be interpreted as statistically robust estimates.
