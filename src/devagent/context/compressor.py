@@ -194,10 +194,11 @@ class ContextCompressor:
         record = {
             "compacted": True,
             "notice": (
-                "Historical tool output was compacted. "
+                "Tool output was compacted. "
                 "Some information has been omitted. "
-                "Use an authorized tool to verify "
-                "missing details if needed."
+                "Use an authorized tool to verify missing details. "
+                "For file reads, request smaller line ranges "
+                "instead of reading the entire file again."
             ),
             "original_bytes": len(raw),
             "sha256": hashlib.sha256(raw).hexdigest(),
@@ -233,6 +234,8 @@ class ContextCompressor:
         self,
         messages: list[dict],
         tools: list[dict],
+        *,
+        allow_recent: bool = False,
     ) -> CompressionResult:
 
         # validate complete tool-call rounds
@@ -262,60 +265,93 @@ class ContextCompressor:
             )
 
         # protect the most recent completed rounds
+                # separate old and protected tool rounds
         old_rounds = rounds[
             :-self.config.keep_recent_rounds
         ]
 
-        eligible = [
+        recent_rounds = rounds[
+            -self.config.keep_recent_rounds:
+        ]
+
+        old_indices = [
             index
             for group in old_rounds
             for index in group
         ]
 
-        # first preserve a preview, then use metadata only
+        recent_indices = [
+            index
+            for group in recent_rounds
+            for index in group
+        ]
+
         preview_options = tuple(dict.fromkeys([
             self.config.preview_chars,
             0,
         ]))
 
-        for preview_chars in preview_options:
+        # compact older results before recent results
+        phases = [
+            old_indices,
+        ]
 
-            for index in eligible:
+        if allow_recent:
+
+            phases.append(
+                recent_indices
+            )
+
+        for eligible in phases:
+
+            for preview_chars in preview_options:
+
+                for index in eligible:
+
+                    if current_tokens <= limit:
+                        break
+
+                    original_content = (
+                        messages[index]["content"]
+                    )
+
+                    replacement = self._compact_result(
+                        original_content,
+                        preview_chars,
+                    )
+
+                    previous_content = (
+                        output[index]["content"]
+                    )
+
+                    output[index]["content"] = (
+                        replacement
+                    )
+
+                    estimated = self.budget.count_input(
+                        output,
+                        tools,
+                    )
+
+                    # reject replacements that increase cost
+                    if estimated >= current_tokens:
+
+                        output[index]["content"] = (
+                            previous_content
+                        )
+
+                        continue
+
+                    current_tokens = estimated
+
+                    compacted.add(index)
 
                 if current_tokens <= limit:
                     break
 
-                original_content = messages[index]["content"]
-
-                replacement = self._compact_result(
-                    original_content,
-                    preview_chars,
-                )
-
-                previous_content = output[index]["content"]
-
-                output[index]["content"] = replacement
-
-                estimated = self.budget.count_input(
-                    output,
-                    tools,
-                )
-
-                # never accept a replacement that increases cost
-                if estimated >= current_tokens:
-
-                    output[index]["content"] = (
-                        previous_content
-                    )
-
-                    continue
-
-                current_tokens = estimated
-
-                compacted.add(index)
-
             if current_tokens <= limit:
                 break
+
 
         # reject requests that remain oversized
         final_tokens = self.budget.validate_input(

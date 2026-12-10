@@ -5,6 +5,7 @@ from devagent.context.engine import (
 )
 
 from devagent.runtime.metrics import RoundMetrics
+from devagent.runtime.diagnostics import ToolDiagnostic
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,6 +37,15 @@ class ExecutionResult:
     context_info: ContextInfo | None = None
 
     round_metrics: tuple[RoundMetrics, ...] = ()
+    tool_diagnostics: tuple[ToolDiagnostic, ...] = ()
+
+
+class ExecutionFailure(RuntimeError):
+
+    def __init__(self, cause: Exception, result: ExecutionResult):
+        self.cause = cause
+        self.result = result
+        super().__init__(type(cause).__name__)
 
 
 def resolve_skill(
@@ -118,17 +128,22 @@ def run_local_agent(
         context_engine=context_engine,
     )
 
-    answer = agent.run(task)
+    def snapshot(answer: str = "") -> ExecutionResult:
+        return ExecutionResult(
+            answer=answer,
+            steps=agent.steps,
+            tool_history=list(agent.tool_history),
+            context_info=agent.context_info,
+            round_metrics=tuple(agent.round_metrics),
+            tool_diagnostics=tuple(agent.tool_diagnostics),
+        )
 
-    return ExecutionResult(
-        answer=answer,
-        steps=agent.steps,
-        tool_history=list(agent.tool_history),
-        context_info=agent.context_info,
-        round_metrics=tuple(
-            agent.round_metrics
-        ),
-    )
+    try:
+        answer = agent.run(task)
+    except Exception as error:
+        raise ExecutionFailure(error, snapshot()) from error
+
+    return snapshot(answer)
 
 
 async def run_mcp_agent(

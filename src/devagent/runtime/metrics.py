@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from devagent.context.finalization import FinalizationDiagnostics
 
 
 @dataclass(frozen=True)
@@ -48,7 +49,13 @@ class RoundMetrics:
     estimated_raw_tokens: int
     estimated_input_tokens: int
     compacted_results: int
+
     usage: TokenUsage | None = None
+
+    evicted_chunks: int = 0
+    estimated_evidence_saved: int = 0
+    estimated_finalization_saved: int = 0
+    finalization_diagnostics: FinalizationDiagnostics | None = None
 
     @property
     def estimated_saved_tokens(self) -> int:
@@ -56,4 +63,13 @@ class RoundMetrics:
         return (
             self.estimated_raw_tokens
             - self.estimated_input_tokens
+        )
+
+    @property
+    def estimated_history_saved(self) -> int:
+
+        return (
+            self.estimated_saved_tokens
+            - self.estimated_evidence_saved
+            - self.estimated_finalization_saved
         )

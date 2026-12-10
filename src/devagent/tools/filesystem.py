@@ -16,6 +16,83 @@ class FileSystemTools:
         if not self.workspace.is_dir():
             raise ValueError("Workspace does not exist")
 
+    def read_file(
+        self,
+        path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> str:
+
+        # preserve backward compatibility
+        if start_line is None and end_line is None:
+
+            return self._read_full_file(path)
+
+        # require a complete and valid line range
+        if (
+            type(start_line) is not int
+            or type(end_line) is not int
+        ):
+
+            raise ValueError(
+                "Both start_line and end_line "
+                "must be integers"
+            )
+
+        if start_line < 1:
+
+            raise ValueError(
+                "start_line must be greater than zero"
+            )
+
+        if end_line < start_line:
+
+            raise ValueError(
+                "end_line must not be smaller "
+                "than start_line"
+            )
+
+        # reuse existing filesystem security checks
+        content = self._read_full_file(path)
+
+        normalized = (
+            content
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+        )
+
+        lines = normalized.split("\n")
+
+        if lines and lines[-1] == "":
+            lines.pop()
+
+        if start_line > len(lines):
+
+            raise ValueError(
+                f"start_line exceeds file length: "
+                f"{len(lines)} lines"
+            )
+
+        limit = min(end_line, len(lines), start_line + 99)
+        selected: list[str] = []
+        result = ""
+        for number in range(start_line, limit + 1):
+            line = f"{number}: {lines[number - 1]}"
+            truncated = number < end_line
+            next_line = number + 1 if truncated and number < len(lines) else None
+            header = (
+                f"[requested: {start_line}-{end_line}; returned: {start_line}-{number}; "
+                f"truncated: {str(truncated).lower()}; next_start_line: {next_line}]"
+            )
+            candidate = "\n".join([header, *selected, line])
+            if len(candidate.encode("utf-8")) > 4000:
+                if not selected:
+                    raise ValueError("A single numbered line exceeds the 4000-byte limit")
+                break
+            selected.append(line)
+            result = candidate
+        return result
+
     def _resolve_path(self, path: str) -> Path:
         # validate relative paths
         relative_path = Path(path)
@@ -78,7 +155,7 @@ class FileSystemTools:
 
         return files
 
-    def read_file(self, path: str) -> str:
+    def _read_full_file(self, path: str) -> str:
         # validate the requested file
         file = self._resolve_path(path)
 

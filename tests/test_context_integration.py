@@ -1,6 +1,8 @@
 import json
+import hashlib
 
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +19,8 @@ from devagent.context.engine import (
     ContextEngine,
     create_context_engine,
 )
+from devagent.context.models import CodeChunk, RetrievalHit
+from devagent.context.token_counter import Utf8TokenEstimator, count_request_tokens
 
 from devagent.runtime.loop import Agent
 
@@ -47,6 +51,7 @@ class FakeProvider:
         self,
         messages,
         tools=None,
+        tool_choice=None,
     ):
 
         self.calls.append({
@@ -530,3 +535,127 @@ def test_retrieval_requires_workspace():
         ])
 
     assert error.value.code == 2
+
+
+def test_evidence_eviction_before_recent_compaction():
+    budget = ContextBudgetManager(BudgetConfig(total_tokens=3848))
+    engine = ContextEngine(budget=budget)
+    messages = [{"role": "system", "content": "system"},
+                {"role": "user", "content": "Review source"}]
+    hit = RetrievalHit(CodeChunk("a.py", "f", "function", 1, 1, "x" * 2400), 1.0)
+    packed = budget.pack(messages, [], [hit])
+    assert len(packed.hits) == 1
+    history = [*messages, tool_call("call_1"),
+               {"role": "tool", "tool_call_id": "call_1", "content": "y" * 1800}]
+    original = deepcopy(history)
+    result, evicted, saved = engine.fit_round(history, [], packed)
+    assert evicted == 1
+    assert saved > 0
+    assert result.compacted_results == 0
+    assert result.messages[-1] == history[-1]
+    assert result.messages[1] == messages[1]
+    assert history == original
+    assert result.compressed_tokens <= 1800
+
+
+@pytest.mark.parametrize("mode", ["none", "bm25"])
+def test_mcp_large_file_budget(tmp_path, monkeypatch, capsys, mode):
+    content = "# " + "x" * 19_900 + "\n"
+    (tmp_path / "large.py").write_text(content, encoding="utf-8")
+    provider = FakeProvider([tool_call("call_1", "mcp__filesystem__read_file", "large.py"), answer()])
+    monkeypatch.setattr(cli, "load_settings", lambda: object())
+    monkeypatch.setattr(cli, "DeepSeekProvider", lambda settings: provider)
+    assert cli.main(["Read large file", "--workspace", str(tmp_path), "--mcp",
+                     "--retrieval", mode, "--token-budget", "12000"]) == 0
+    captured = capsys.readouterr()
+    assert "Task completed." in captured.out
+    assert len(provider.calls) == 2
+    request = provider.calls[1]
+    assert count_request_tokens(request["messages"], request["tools"], Utf8TokenEstimator()) <= 9952
+    result = request["messages"][-1]
+    assert result["role"] == "tool" and result["tool_call_id"] == "call_1"
+    record = json.loads(result["content"])
+    assert record["compacted"] is True
+    assert record["original_ok"] is True
+    expected = json.dumps({"ok": True, "data": {"content": content}}, ensure_ascii=False, allow_nan=False)
+    assert record["sha256"] == hashlib.sha256(expected.encode()).hexdigest()
+
+
+def test_mcp_runtime_source_budget(monkeypatch):
+    workspace = Path(__file__).resolve().parents[1] / "src" / "devagent"
+    source = (workspace / "cli.py").read_text(encoding="utf-8")
+    provider = FakeProvider([
+        tool_call("call_1", "mcp__filesystem__read_file", "cli.py"), answer(),
+    ])
+    monkeypatch.setattr(cli, "load_settings", lambda: object())
+    monkeypatch.setattr(cli, "DeepSeekProvider", lambda settings: provider)
+    assert cli.main(["Explain how model execution rounds are limited", "--workspace",
+                     str(workspace), "--mcp", "--retrieval", "bm25",
+                     "--token-budget", "12000"]) == 0
+    assert len(provider.calls) == 2
+    request = provider.calls[1]
+    assert count_request_tokens(request["messages"], request["tools"], Utf8TokenEstimator()) <= 9952
+    result = request["messages"][-1]
+    assert result["role"] == "tool" and result["tool_call_id"] == "call_1"
+    payload = json.loads(result["content"])
+    if payload.get("compacted"):
+        expected = json.dumps({"ok": True, "data": {"content": source}}, ensure_ascii=False, allow_nan=False)
+        assert payload["original_ok"] is True
+        assert payload["sha256"] == hashlib.sha256(expected.encode()).hexdigest()
+    else:
+        assert payload["ok"] is True
+        assert payload["data"]["content"] == source
+
+
+@pytest.mark.parametrize("use_mcp", [False, True])
+def test_line_range_tool(workspace, monkeypatch, use_mcp):
+    name = "mcp__filesystem__read_file" if use_mcp else "read_file"
+    response = tool_call("call_1", name)
+    response["tool_calls"][0]["function"]["arguments"] = json.dumps({
+        "path": "calculator.py", "start_line": 2, "end_line": 2})
+    provider = FakeProvider([response, answer()])
+    monkeypatch.setattr(cli, "load_settings", lambda: object())
+    monkeypatch.setattr(cli, "DeepSeekProvider", lambda settings: provider)
+    args = ["Read line", "--workspace", str(workspace)]
+    if use_mcp:
+        args.append("--mcp")
+    assert cli.main(args) == 0
+    result = json.loads(provider.calls[1]["messages"][-1]["content"])
+    assert result["ok"] is True
+    value = result["data"]["content"] if use_mcp else result["data"]
+    assert value.endswith("\n2:     return a - b")
+    assert "requested: 2-2; returned: 2-2; truncated: false; next_start_line: None" in value
+
+
+@pytest.mark.parametrize("use_mcp", [False, True])
+def test_invalid_line_ranges(tmp_path, monkeypatch, use_mcp):
+    (tmp_path / "small.py").write_text("a\nb\n", encoding="utf-8")
+    (tmp_path / "long.py").write_text("x" * 4001, encoding="utf-8")
+    (tmp_path / "huge.py").write_text("x" * 20001, encoding="utf-8")
+    (tmp_path / ".hidden.py").write_text("hidden", encoding="utf-8")
+    (tmp_path / "link.py").symlink_to(tmp_path / "small.py")
+    bad = [
+        {"path": "small.py", "start_line": 0, "end_line": 1},
+        {"path": "small.py", "start_line": 2, "end_line": 1},
+        {"path": "small.py", "start_line": 1},
+        {"path": "small.py", "start_line": 3, "end_line": 3},
+        {"path": "long.py", "start_line": 1, "end_line": 1},
+        {"path": "small.py", "start_line": "1", "end_line": 1},
+        {"path": "../outside.py", "start_line": 1, "end_line": 1},
+        {"path": ".hidden.py", "start_line": 1, "end_line": 1},
+        {"path": "huge.py", "start_line": 1, "end_line": 1},
+        {"path": "link.py", "start_line": 1, "end_line": 1},
+    ]
+    name = "mcp__filesystem__read_file" if use_mcp else "read_file"
+    calls = [{"id": f"call_{i}", "type": "function", "function": {
+        "name": name, "arguments": json.dumps(args)}} for i, args in enumerate(bad)]
+    provider = FakeProvider([{"role": "assistant", "content": None, "tool_calls": calls}, answer()])
+    monkeypatch.setattr(cli, "load_settings", lambda: object())
+    monkeypatch.setattr(cli, "DeepSeekProvider", lambda settings: provider)
+    args = ["Read lines", "--workspace", str(tmp_path)]
+    if use_mcp:
+        args.append("--mcp")
+    assert cli.main(args) == 0
+    results = provider.calls[1]["messages"][-len(bad):]
+    assert len(results) == len(bad)
+    assert all(json.loads(item["content"])["ok"] is False for item in results)

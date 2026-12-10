@@ -135,7 +135,7 @@ def test_cli_skill_prompt(
 
     class FakeProvider:
 
-        def complete(self, messages, tools=None):
+        def complete(self, messages, tools=None, tool_choice=None):
 
             system = messages[0]["content"]
 
@@ -146,7 +146,8 @@ def test_cli_skill_prompt(
 
             if expected is None:
 
-                assert system == DEFAULT_SYSTEM_PROMPT
+                assert system.startswith(DEFAULT_SYSTEM_PROMPT + "\n\nModel round 1 of ")
+                assert "Active skill:" not in system
 
             else:
 
@@ -284,7 +285,7 @@ def test_cli_mcp_with_skill(
 
             self.rounds = 0
 
-        def complete(self, messages, tools=None):
+        def complete(self, messages, tools=None, tool_choice=None):
 
             self.rounds += 1
 

@@ -11,6 +11,10 @@
 - Top-K: 3
 - Chunking: AST-based, maximum 60 lines
 
+This is a frozen development corpus, not a general-purpose retrieval
+benchmark. Hit@3 denotes whether at least one labeled target appears in
+the first three results; it should not be relabeled as general Recall@3.
+
 ## BM25 Configuration
 
 - k1: 1.2
@@ -122,7 +126,8 @@ rather than a general retrieval performance guarantee.
 - The number of successfully retrieved targets increased from 4 to 5.
 - Agent.run was ranked fourth by both individual retrievers
   but reached third place after reciprocal rank fusion.
-- The Chinese execution-limit query remained unsuccessful.
+- The Chinese execution-limit query missed its labeled target in BM25,
+  embedding and hybrid retrieval alike.
 - Multiple chunks from the same symbol may occupy retrieval slots.
 
 ### Validation

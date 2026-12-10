@@ -294,6 +294,29 @@ def test_protected_context_overflow():
         )
 
 
+def test_emergency_recent_compaction():
+    messages = make_messages()
+    content = json.dumps({"ok": True, "data": "x" * 20_000})
+    append_round(messages, ["call_1"], [content])
+    original = deepcopy(messages)
+    compressor = make_compressor(input_limit=1500)
+
+    with pytest.raises(ContextBudgetExceeded):
+        compressor.compress(messages, [])
+
+    result = compressor.compress(messages, [], allow_recent=True)
+    assert messages == original
+    assert result.messages[:3] == original[:3]
+    assert result.messages[3]["role"] == "tool"
+    assert result.messages[3]["tool_call_id"] == "call_1"
+    assert result.compressed_tokens <= 1500
+    assert result.compacted_results == 1
+    record = json.loads(result.messages[3]["content"])
+    assert record["compacted"] is True
+    assert record["original_ok"] is True
+    assert record["sha256"] == hashlib.sha256(content.encode()).hexdigest()
+
+
 @pytest.mark.parametrize(
     "problem",
     [

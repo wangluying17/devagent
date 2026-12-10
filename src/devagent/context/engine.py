@@ -9,10 +9,14 @@ from devagent.context.retriever import Retriever, HybridRetriever
 from devagent.context.budget import (
     BudgetConfig,
     ContextBudgetManager,
+    ContextBudgetExceeded,
     PackedContext,
 )
 
-from devagent.context.compressor import ContextCompressor
+from devagent.context.compressor import (
+    ContextCompressor,
+    CompressionResult,
+)
 
 
 @dataclass(frozen=True)
@@ -107,6 +111,108 @@ class ContextEngine:
         )
 
         return packed, info
+    def fit_round(
+        self,
+        messages: list[dict],
+        tools: list[dict],
+        initial_context: PackedContext,
+    ) -> tuple[CompressionResult, int, int]:
+
+        # keep the original user task separate from evidence
+        base_messages = messages[:2]
+
+        history = messages[2:]
+
+        selected_hits = list(
+            initial_context.hits
+        )
+
+        # measure the request with all initially selected evidence
+        full_input = [
+            messages[0],
+            *initial_context.messages[1:],
+            *history,
+        ]
+
+        full_tokens = self.budget.count_input(
+            full_input,
+            tools,
+        )
+
+        candidate_input = full_input
+
+        # progressively remove low-ranked evidence
+        for keep in range(
+            len(selected_hits),
+            -1,
+            -1,
+        ):
+
+            if keep == len(selected_hits):
+
+                packed = initial_context
+
+            else:
+
+                packed = self.budget.pack(
+                    base_messages,
+                    tools,
+                    selected_hits[:keep],
+                )
+
+            candidate_input = [
+                messages[0],
+                *packed.messages[1:],
+                *history,
+            ]
+
+            evicted_chunks = (
+                len(selected_hits)
+                - len(packed.hits)
+            )
+
+            try:
+
+                # protect recent results whenever possible
+                result = self.compressor.compress(
+                    candidate_input,
+                    tools,
+                )
+
+            except ContextBudgetExceeded:
+
+                continue
+
+            evidence_saved = (
+                full_tokens
+                - result.original_tokens
+            )
+
+            return (
+                result,
+                evicted_chunks,
+                evidence_saved,
+            )
+
+        # all optional evidence has been removed
+        # allow recent tool result compaction as a last resort
+        result = self.compressor.compress(
+            candidate_input,
+            tools,
+            allow_recent=True,
+        )
+
+        evidence_saved = (
+            full_tokens
+            - result.original_tokens
+        )
+
+        return (
+            result,
+            len(selected_hits),
+            evidence_saved,
+        )
+
 
 
 def create_context_engine(

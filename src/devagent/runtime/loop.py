@@ -1,9 +1,13 @@
+import re
+import unicodedata
 from typing import Protocol
 
 from devagent.context.engine import (
     ContextEngine,
     ContextInfo,
 )
+from devagent.context.budget import ContextBudgetManager
+from devagent.context.finalization import build_finalization_context
 
 from devagent.context.token_counter import (
     Utf8TokenEstimator,
@@ -14,6 +18,8 @@ from devagent.runtime.metrics import (
     TokenUsage,
     RoundMetrics,
 )
+from devagent.runtime.diagnostics import ToolDiagnostic, collect_tool_diagnostic
+from devagent.runtime.errors import ProviderResponseError
 
 
 class ModelProvider(Protocol):
@@ -22,6 +28,7 @@ class ModelProvider(Protocol):
         self,
         messages: list[dict],
         tools: list[dict] | None = None,
+        tool_choice: str | None = None,
     ) -> dict:
         ...
 
@@ -49,6 +56,38 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 
+class MaxStepsExceeded(RuntimeError):
+    """The agent used all permitted model rounds without a final answer."""
+
+    def __init__(self, max_steps: int):
+        self.max_steps = max_steps
+        super().__init__(f"Agent exceeded maximum steps: {max_steps}")
+
+
+class EmptyModelResponse(RuntimeError):
+    """The model returned neither tool calls nor a usable answer."""
+
+    def __init__(self):
+        super().__init__("Model returned an empty response")
+
+
+class InvalidFinalResponse(RuntimeError):
+    """The model returned tool protocol markup as final text."""
+
+    def __init__(self):
+        super().__init__("Model returned invalid tool protocol in final response")
+
+
+_DSML_TAG = re.compile(
+    r"<\s*/?\s*\|{1,2}\s*DSML\s*\|{1,2}\s*(?:calls|function_calls|invoke|parameter)\b[^>]*>",
+    re.IGNORECASE,
+)
+
+
+def contains_tool_protocol(content: str) -> bool:
+    return bool(_DSML_TAG.search(unicodedata.normalize("NFKC", content)))
+
+
 class Agent:
 
     def __init__(
@@ -74,6 +113,7 @@ class Agent:
 
         self.steps = 0
         self.tool_history: list[str] = []
+        self.tool_diagnostics: list[ToolDiagnostic] = []
 
         self.context_info: ContextInfo | None = None
 
@@ -90,6 +130,8 @@ class Agent:
         # reset task-level execution state
         self.steps = 0
         self.tool_history = []
+        self.tool_diagnostics = []
+        diagnostic_counts: dict[bytes, int] = {}
         self.context_info = None
         self.round_metrics = []
 
@@ -107,7 +149,7 @@ class Agent:
 
         schemas = self.registry.schemas()
 
-        initial_messages = None
+        initial_context = None
 
         # retrieve and pack initial workspace evidence
         if self.context_engine is not None:
@@ -115,35 +157,75 @@ class Agent:
             packed, info = (
                 self.context_engine.prepare(
                     messages,
-                    schemas,
+                    schemas if self.max_steps > 1 else [],
                 )
             )
 
-            initial_messages = packed.messages
+            initial_context = packed
 
             self.context_info = info
 
         for step in range(self.max_steps):
 
-            if self.context_engine is not None:
+            final_round = step + 1 == self.max_steps
+            round_schemas = [] if final_round else schemas
+            guidance = (
+                f"Model round {step + 1} of {self.max_steps}. "
+                f"Remaining model rounds after this one: {self.max_steps - step - 1}. "
+            )
+            if final_round:
+                guidance += (
+                    "This is the final round; no tools are available. "
+                    "Provide a final answer based only on evidence already obtained. "
+                    "Explicitly identify unresolved questions and missing evidence. "
+                    "Do not invent source citations, facts, or tool results."
+                )
+            round_messages = [
+                {"role": "system", "content": self.system_prompt + "\n\n" + guidance},
+                *messages[1:],
+            ]
 
-                # combine initial evidence with raw execution history
-                context_input = [
-                    *initial_messages,
-                    *messages[2:],
-                ]
+            evicted_chunks = 0
 
-                # compact history without changing raw messages
-                compressed = (
-                    self.context_engine.compressor.compress(
-                        context_input,
-                        schemas,
-                    )
+            evidence_saved = 0
+            finalization_saved = 0
+
+            if final_round:
+                budget = self.context_engine.budget if self.context_engine is not None else ContextBudgetManager()
+                finalization = build_finalization_context(messages, initial_context, budget)
+                model_messages = finalization.messages
+                raw_messages = round_messages
+                if initial_context is not None:
+                    raw_messages = [
+                        round_messages[0],
+                        *initial_context.messages[1:],
+                        *messages[2:],
+                    ]
+                raw_tokens = count_request_tokens(raw_messages, [], budget.counter)
+                input_tokens = finalization.input_tokens
+                compacted_results = 0
+                finalization_saved = raw_tokens - input_tokens
+
+            elif self.context_engine is not None:
+
+                assert initial_context is not None
+
+                (
+                    compressed,
+                    evicted_chunks,
+                    evidence_saved,
+                ) = self.context_engine.fit_round(
+                    round_messages,
+                    round_schemas,
+                    initial_context,
                 )
 
                 model_messages = compressed.messages
 
-                raw_tokens = compressed.original_tokens
+                raw_tokens = (
+                    compressed.original_tokens
+                    + evidence_saved
+                )
 
                 input_tokens = (
                     compressed.compressed_tokens
@@ -156,11 +238,11 @@ class Agent:
             else:
 
                 # preserve the original execution mode
-                model_messages = messages
+                model_messages = round_messages
 
                 raw_tokens = count_request_tokens(
-                    messages,
-                    schemas,
+                    round_messages,
+                    round_schemas,
                     Utf8TokenEstimator(),
                 )
 
@@ -168,13 +250,20 @@ class Agent:
 
                 compacted_results = 0
 
+
             self.steps = step + 1
 
             # invoke the model only after context validation
-            response = self.provider.complete(
-                model_messages,
-                tools=schemas,
-            )
+            response_error = None
+            try:
+                response = self.provider.complete(
+                    model_messages,
+                    tools=None if final_round else round_schemas,
+                    tool_choice=None if final_round else "auto",
+                )
+            except ProviderResponseError as error:
+                # the provider received a response before detecting the error
+                response_error = error
 
             # collect optional provider usage
             usage = getattr(
@@ -193,8 +282,14 @@ class Agent:
                     estimated_input_tokens=input_tokens,
                     compacted_results=compacted_results,
                     usage=usage,
+                    evicted_chunks=evicted_chunks,
+                    estimated_evidence_saved=evidence_saved,
+                    estimated_finalization_saved=finalization_saved, finalization_diagnostics=finalization.summary() if final_round else None,
                 )
             )
+
+            if response_error is not None:
+                raise response_error
 
             # preserve the original model response
             messages.append(response)
@@ -213,9 +308,10 @@ class Agent:
                     or not content.strip()
                 ):
 
-                    raise RuntimeError(
-                        "Model returned an empty response"
-                    )
+                    raise EmptyModelResponse()
+
+                if contains_tool_protocol(content):
+                    raise InvalidFinalResponse()
 
                 return content
 
@@ -236,6 +332,10 @@ class Agent:
                     arguments,
                 )
 
+                diagnostic = collect_tool_diagnostic(
+                    self.steps, name, arguments, result, diagnostic_counts
+                )
+                self.tool_diagnostics.append(diagnostic)
                 self.tool_history.append(name)
 
                 # keep complete tool results in raw history
@@ -245,7 +345,4 @@ class Agent:
                     "content": result,
                 })
 
-        raise RuntimeError(
-            f"Agent exceeded maximum steps: "
-            f"{self.max_steps}"
-        )
+        raise MaxStepsExceeded(self.max_steps)
