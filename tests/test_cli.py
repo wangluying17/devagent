@@ -100,7 +100,7 @@ def test_cli_agent_execution(monkeypatch, capsys, tmp_path):
         def __init__(self):
             self.rounds = 0
 
-        def complete(self, messages, tools=None):
+        def complete(self, messages, tools=None, tool_choice=None):
 
             self.rounds += 1
 

@@ -5,6 +5,7 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
 from devagent.tools.filesystem import FileSystemTools
+from devagent.tools.registry import READ_FILE_DESCRIPTION
 
 
 def create_server(workspace: str | Path) -> FastMCP:
@@ -12,8 +13,8 @@ def create_server(workspace: str | Path) -> FastMCP:
     # initialize the existing filesystem tools
     filesystem = FileSystemTools(workspace)
 
-    # initialize the mcp server
-    server = FastMCP("devagent-filesystem")
+    # keep routine mcp requests out of the user-facing terminal
+    server = FastMCP("devagent-filesystem", log_level="WARNING")
 
     @server.tool()
     def list_files(path: str = ".") -> dict[str, list[str]]:
@@ -23,12 +24,19 @@ def create_server(workspace: str | Path) -> FastMCP:
             "files": filesystem.list_files(path)
         }
 
-    @server.tool()
-    def read_file(path: str) -> dict[str, str]:
+    @server.tool(description=READ_FILE_DESCRIPTION)
+    def read_file(
+        path: str,
+        start_line: int | None = None,
+        end_line: int | None = None
+    ) -> dict[str, str]:
         """Read a file using its workspace-relative path."""
-
         return {
-            "content": filesystem.read_file(path)
+            "content": filesystem.read_file(
+                path=path,
+                start_line=start_line,
+                end_line=end_line,
+            )
         }
 
     return server

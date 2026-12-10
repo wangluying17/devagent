@@ -1,5 +1,11 @@
 import sys
+from devagent.context.engine import (
+    ContextEngine,
+    ContextInfo,
+)
 
+from devagent.runtime.metrics import RoundMetrics
+from devagent.runtime.diagnostics import ToolDiagnostic
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +33,19 @@ class ExecutionResult:
     answer: str
     steps: int
     tool_history: list[str]
+
+    context_info: ContextInfo | None = None
+
+    round_metrics: tuple[RoundMetrics, ...] = ()
+    tool_diagnostics: tuple[ToolDiagnostic, ...] = ()
+
+
+class ExecutionFailure(RuntimeError):
+
+    def __init__(self, cause: Exception, result: ExecutionResult):
+        self.cause = cause
+        self.result = result
+        super().__init__(type(cause).__name__)
 
 
 def resolve_skill(
@@ -98,23 +117,33 @@ def run_local_agent(
     task: str,
     max_steps: int,
     system_prompt: str,
+    context_engine: ContextEngine | None = None,
 ) -> ExecutionResult:
 
-    # initialize the existing agent runtime
     agent = Agent(
         provider=provider,
         registry=registry,
         max_steps=max_steps,
         system_prompt=system_prompt,
+        context_engine=context_engine,
     )
 
-    answer = agent.run(task)
+    def snapshot(answer: str = "") -> ExecutionResult:
+        return ExecutionResult(
+            answer=answer,
+            steps=agent.steps,
+            tool_history=list(agent.tool_history),
+            context_info=agent.context_info,
+            round_metrics=tuple(agent.round_metrics),
+            tool_diagnostics=tuple(agent.tool_diagnostics),
+        )
 
-    return ExecutionResult(
-        answer=answer,
-        steps=agent.steps,
-        tool_history=list(agent.tool_history),
-    )
+    try:
+        answer = agent.run(task)
+    except Exception as error:
+        raise ExecutionFailure(error, snapshot()) from error
+
+    return snapshot(answer)
 
 
 async def run_mcp_agent(
@@ -123,9 +152,9 @@ async def run_mcp_agent(
     task: str,
     max_steps: int,
     system_prompt: str,
+    context_engine: ContextEngine | None = None,
 ) -> ExecutionResult:
 
-    # configure the trusted filesystem server
     workspace = Path(workspace).resolve()
 
     config = MCPServerConfig(
@@ -141,12 +170,10 @@ async def run_mcp_agent(
 
     client = MCPClient(config)
 
-    # expose only mcp tools in mcp mode
     registry = UnifiedToolRegistry(
         ToolRegistry()
     )
 
-    # keep the connection alive for the entire task
     async with client.connect() as connection:
 
         await registry.add_connection(
@@ -157,7 +184,6 @@ async def run_mcp_agent(
             },
         )
 
-        # run the synchronous runtime in a worker thread
         return await to_thread.run_sync(
             run_local_agent,
             provider,
@@ -165,4 +191,5 @@ async def run_mcp_agent(
             task,
             max_steps,
             system_prompt,
+            context_engine,
         )

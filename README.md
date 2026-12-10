@@ -70,6 +70,15 @@ through a shared agent runtime.
 - Shared coding and career analysis workflows
 - Task-level resource lifecycle management
 
+### Context Engineering
+
+- AST-based repository indexing and code-aware BM25 retrieval
+- Optional embedding retrieval and hybrid retrieval using reciprocal rank fusion (RRF)
+- Estimated context budgets, history compression, and dynamic evidence eviction
+- Independent finalization context with range-aware deduplication and coverage-aware selection
+- Graceful bounded file-range reads with continuation metadata
+- Execution-failure diagnostics, partial metrics, and actual API usage tracking when available
+
 ## Architecture
 
 ```mermaid
@@ -81,7 +90,8 @@ flowchart TD
     D --> R[Skill Routing]
     R --> ACT[Skill Activation]
     ACT --> P[Prompt Composition]
-    P --> A[Agent Runtime]
+    P --> CE[Context Engine]
+    CE --> A[Agent Runtime]
     H --> A
     A <--> L[Model Provider]
     A <--> T[Unified Tool Adapter]
@@ -109,6 +119,14 @@ source .venv/bin/activate
 python -m pip install -e ".[dev]"
 ```
 
+Embedding and hybrid retrieval additionally require the optional semantic
+dependencies: `python -m pip install -e ".[dev,semantic]"`. They use the
+pinned `intfloat/multilingual-e5-small` model revision in
+`src/devagent/context/embeddings.py`. The first use may download model files;
+for offline operation, pre-populate the Hugging Face cache and set
+`HF_HUB_OFFLINE=1`. Missing dependencies or an incomplete cache prevent
+semantic modes from running offline. BM25 and budget-only do not load this model.
+
 ## Configuration
 
 ```bash
@@ -134,6 +152,37 @@ devagent --list-skills
 ```bash
 devagent "Find arithmetic bugs" --workspace examples/calculator
 ```
+
+This baseline uses neither retrieval nor an explicit context budget during
+ordinary rounds. All examples executing a task use the model API.
+
+### Context modes
+
+Run from the repository root; all examples after baseline enable a 12,000-token
+estimated total budget including 2,048 reserved output tokens:
+
+```bash
+# baseline
+devagent "Review calculator arithmetic" --workspace examples/calculator
+
+# budget-only
+devagent "Review calculator arithmetic" --workspace examples/calculator --token-budget 12000
+
+# bm25
+devagent "Review calculator arithmetic" --workspace examples/calculator --retrieval bm25 --token-budget 12000
+
+# embedding (requires semantic dependencies and model cache)
+devagent "Review calculator arithmetic" --workspace examples/calculator --retrieval embedding --token-budget 12000
+
+# hybrid (requires semantic dependencies and model cache)
+devagent "Review calculator arithmetic" --workspace examples/calculator --retrieval hybrid --token-budget 12000
+
+# mcp, explicit skill and hybrid retrieval
+devagent "Review calculator arithmetic" --workspace examples/calculator --mcp --skill code-reviewer --retrieval hybrid --token-budget 12000
+```
+
+The final model round uses a budgeted independent context even in baseline
+mode. Budgets are estimates, not measured API usage or billing limits.
 
 ### MCP Tool Execution
 
@@ -193,6 +242,7 @@ devagent/
 ├── scripts/
 ├── skills/
 ├── src/devagent/
+│   ├── context/
 │   ├── mcp/
 │   │   ├── servers/
 │   │   ├── adapter.py
@@ -216,21 +266,27 @@ python -m pytest -v
 python -m pip check
 ```
 
-Current automated test suite:
-
-| Module | Tests |
-| --- | ---: |
-| Tool Registry | 10 |
-| Agent Runtime | 7 |
-| CLI Integration | 7 |
-| MCP Client | 6 |
-| MCP Adapter | 10 |
-| Skills Engine | 13 |
-| Harness Integration | 11 |
-| Total | 64 |
-
 Automated tests use deterministic model responses and
-real local MCP communication without requiring LLM API keys.
+fake embeddings alongside real local MCP communication without requiring
+LLM API keys or model downloads.
+
+## Evaluation snapshot
+
+The frozen retrieval benchmark contains 26 files, 128 chunks and six queries:
+BM25 achieved Hit@3 66.67% / MRR@3 0.4444, embedding 66.67% / 0.4722,
+and hybrid 83.33% / 0.5278. The Chinese query missed in all three modes.
+These small-sample measurements are not a general retrieval guarantee.
+The synthetic history-compression experiment reduced cumulative estimated
+input from 74,555 to 29,919 tokens (59.87%); estimates are not API billing.
+The frozen context-selection experiment reduced mean estimated input by 26.95%.
+An offline same-order MCP replay increased source-line coverage from 174/348
+to 264/348. One later Runtime run reported estimated cumulative input of
+112,052 before and 70,763 after context management (36.85% lower); this is
+not a measurement of API cost savings. Its answer still omitted an early
+termination mechanism, so it does not establish complete task accuracy.
+See the [retrieval report](docs/evaluation/retrieval-baseline.md),
+[compression report](docs/evaluation/context-compression.md), and
+[end-to-end report](docs/evaluation/agent-end-to-end.md) for methodology and limitations.
 
 ## Continuous Integration
 
@@ -262,7 +318,7 @@ matching rather than semantic retrieval.
 - [x] Phase 0: Project Initialization
 - [x] Phase 1: Core Agent Runtime
 - [x] Phase 2: MCP and Dynamic Skills
-- [ ] Phase 3: Context Engineering
+- [x] Phase 3: Context Engineering
 - [ ] Phase 4: Memory and Checkpoint Recovery
 - [ ] Phase 5: Coding Agent
 - [ ] Phase 6: Career Agent

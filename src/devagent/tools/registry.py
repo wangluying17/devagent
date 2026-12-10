@@ -9,6 +9,17 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from devagent.tools.filesystem import FileSystemTools
 
 
+READ_FILE_DESCRIPTION = (
+    "Read a workspace file. For source analysis and line-number citations, "
+    "prefer reading numbered ranges. Provide start_line and end_line together; "
+    "line numbers start at 1 and include both endpoints. Each range may "
+    "return at most 100 lines and 4000 bytes; longer ranges are truncated "
+    "at complete line boundaries. Follow next_start_line to continue. "
+    "Avoid repeatedly reading evidence already obtained. "
+    "Use smaller ranges when results are too large or have been compacted."
+)
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str
@@ -128,6 +139,8 @@ class ReadFileArgs(BaseModel):
     path: str = Field(
         description="Relative file path inside the workspace",
     )
+    start_line: int | None = None
+    end_line: int | None = None
 
 
 def create_registry(workspace: str | Path) -> ToolRegistry:
@@ -147,7 +160,7 @@ def create_registry(workspace: str | Path) -> ToolRegistry:
     # register the file reading tool
     registry.register(
         name="read_file",
-        description="Read the content of a file inside the workspace.",
+        description=READ_FILE_DESCRIPTION,
         args_model=ReadFileArgs,
         handler=filesystem.read_file,
     )

@@ -1,5 +1,6 @@
 from openai import OpenAI
-
+from devagent.runtime.metrics import TokenUsage
+from devagent.runtime.errors import ProviderResponseError
 from devagent.config import Settings
 
 
@@ -13,14 +14,19 @@ class DeepSeekProvider:
             timeout=60.0,
             max_retries=1
         )
-
+        self.last_usage: TokenUsage | None = None
         self.model = settings.model
 
-    def complete( 
+    def complete(
         self,
         messages: list[dict],
         tools: list[dict] | None = None,
+        tool_choice: str | None = None,
     ) -> dict:
+        if tool_choice not in (None, "auto", "none"):
+            raise ValueError("Unsupported tool choice")
+        # reset usage before each model request
+        self.last_usage = None
         # build the model request
         request = {
             "model": self.model,
@@ -36,10 +42,16 @@ class DeepSeekProvider:
         # include tools only when provided
         if tools:
             request["tools"] = tools
-            request["tool_choice"] = "auto"
+            request["tool_choice"] = tool_choice or "auto"
+        elif tool_choice == "none":
+            request["tool_choice"] = "none"
 
         response = self.client.chat.completions.create(
             **request
+        )
+        # retain usage separately from model messages
+        self.last_usage = TokenUsage.from_response(
+            response
         )
 
         choice = response.choices[0]
@@ -47,11 +59,11 @@ class DeepSeekProvider:
         if choice.finish_reason not in (
             "stop", "tool_calls"
         ):
-            raise RuntimeError(
-                f"Unexpected finish reason: {choice.finish_reason}"
-            )
+            raise ProviderResponseError("Unexpected model finish reason")
 
         message = choice.message
+        if (choice.finish_reason == "tool_calls") != bool(message.tool_calls):
+            raise ProviderResponseError("Inconsistent model tool call response")
 
         # normalize the response for the agent runtime
         result = {

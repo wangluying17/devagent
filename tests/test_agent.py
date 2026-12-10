@@ -15,7 +15,7 @@ class FakeProvider:
         self.responses = iter(responses)
         self.requests = []
 
-    def complete(self, messages, tools=None):
+    def complete(self, messages, tools=None, tool_choice=None):
 
         # preserve the request for later assertions
         self.requests.append({
