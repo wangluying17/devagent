@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -1367,3 +1369,1387 @@ def test_safe_takeover_rolls_back_on_failure(
             run.run_id,
             limit=1000,
         ) == original_events
+
+_CRASH_TAKEOVER_SCRIPT = """
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
+
+from devagent.memory.recovery_takeover import TakeoverApproval
+from devagent.memory.sqlite_store import SQLiteStore
+import devagent.memory.sqlite_store as sqlite_module
+
+
+path = sys.argv[1]
+run_id = UUID(sys.argv[2])
+boundary = sys.argv[3]
+new_owner = UUID(sys.argv[4])
+
+with SQLiteStore(path) as store:
+    run = store.get_run(run_id)
+    checkpoint = store.latest_checkpoint(run_id)
+
+    # simulate an expired lease
+    timestamp = run.lease_until + timedelta(seconds=1)
+
+    class FutureDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(
+                timestamp.timestamp(),
+                tz or timezone.utc,
+            )
+
+    sqlite_module.datetime = FutureDatetime
+
+    approval = TakeoverApproval(
+        run_id=run.run_id,
+        run_version=run.version,
+        previous_owner_id=run.owner_id,
+        previous_owner_epoch=run.owner_epoch,
+        checkpoint_id=checkpoint.checkpoint_id,
+        through_seq=checkpoint.through_seq,
+        new_owner_id=new_owner,
+        approved_until=timestamp + timedelta(minutes=2),
+        executor_quiescence="synthetic executor check",
+        external_operations_quiescence="synthetic operation check",
+        uncertain_side_effects="synthetic side effect check",
+    )
+
+    lease_until = FutureDatetime.fromtimestamp(
+        (timestamp + timedelta(minutes=5)).timestamp(),
+        timezone.utc,
+    )
+
+    def takeover():
+        return store.takeover_run(
+            run_id,
+            approval,
+            lease_until,
+            current_config=run.execution_config,
+            current_max_steps=run.max_steps,
+            workspace=run.workspace,
+            current_system_prompt=(
+                checkpoint.original_system_prompt
+            ),
+            allow_sensitive=True,
+        )
+
+    if boundary == "before_commit":
+        with store.transaction():
+            resumed, saved = takeover()
+
+            assert resumed.owner_id == new_owner
+            assert saved.run_version == resumed.version
+
+            print("takeover written but not committed", flush=True)
+
+            # terminate without rollback or cleanup
+            os._exit(71)
+
+    elif boundary == "after_commit":
+        resumed, saved = takeover()
+
+        assert resumed.owner_id == new_owner
+        assert saved.run_version == resumed.version
+
+        print("takeover committed", flush=True)
+
+        # terminate without closing the database
+        os._exit(72)
+
+    else:
+        raise ValueError("invalid crash boundary")
+"""
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "before_model",
+        "tools_pending",
+        "tool_results_committed",
+    ],
+)
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "before_commit",
+        "after_commit",
+    ],
+)
+def test_process_crash_recovery(
+    tmp_path,
+    scenario,
+    boundary,
+):
+    path = tmp_path / "crash-recovery.db"
+    new_owner = uuid4()
+
+    # persist the original execution state
+    with SQLiteStore(path) as store:
+        run, checkpoint, current = make_plan_case(
+            store,
+            tmp_path,
+            scenario=scenario,
+        )
+
+        original_events = store.list_events(
+            run.run_id,
+            limit=1000,
+        )
+
+        original_checkpoints = store.list_checkpoints(
+            run.run_id,
+            limit=100,
+        )
+
+    # execute takeover in an independent process
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _CRASH_TAKEOVER_SCRIPT,
+            str(path),
+            str(run.run_id),
+            boundary,
+            str(new_owner),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    expected_code = (
+        71
+        if boundary == "before_commit"
+        else 72
+    )
+
+    expected_message = (
+        "takeover written but not committed"
+        if boundary == "before_commit"
+        else "takeover committed"
+    )
+
+    # ensure the process reached the intended crash point
+    assert process.returncode == expected_code, (
+        process.stdout,
+        process.stderr,
+    )
+
+    assert expected_message in process.stdout
+
+    # reopen the database without relying on child cleanup
+    with SQLiteStore(path) as store:
+        recovered = store.get_run(run.run_id)
+
+        latest_checkpoint = store.latest_checkpoint(
+            run.run_id
+        )
+
+        recovered_events = store.list_events(
+            run.run_id,
+            limit=1000,
+        )
+
+        recovered_checkpoints = store.list_checkpoints(
+            run.run_id,
+            limit=100,
+        )
+
+        if boundary == "before_commit":
+            # uncommitted changes must disappear
+            assert recovered == run
+            assert latest_checkpoint == checkpoint
+            assert recovered_events == original_events
+
+            assert (
+                recovered_checkpoints
+                == original_checkpoints
+            )
+
+            assert store.check_run_fence(
+                run.run_id,
+                run.version,
+                run.owner_id,
+                run.owner_epoch,
+            ) == run
+
+            with pytest.raises(OwnershipConflict):
+                store.check_run_fence(
+                    run.run_id,
+                    run.version,
+                    new_owner,
+                    run.owner_epoch + 1,
+                )
+
+        else:
+            # committed changes must survive process termination
+            assert recovered.owner_id == new_owner
+
+            assert (
+                recovered.owner_epoch
+                == run.owner_epoch + 1
+            )
+
+            assert recovered.version == run.version + 3
+
+            assert recovered.status == RunStatus.RUNNING
+
+            assert latest_checkpoint.run_version == (
+                recovered.version
+            )
+
+            assert latest_checkpoint.through_seq == (
+                checkpoint.through_seq + 4
+            )
+
+            assert (
+                recovered_events[:len(original_events)]
+                == original_events
+            )
+
+            assert [
+                event.event_type
+                for event in recovered_events[-4:]
+            ] == [
+                EventType.RUN_INTERRUPTED,
+                EventType.CHECKPOINT_CREATED,
+                EventType.RUN_RESUMED,
+                EventType.CHECKPOINT_CREATED,
+            ]
+
+            assert len(recovered_checkpoints) == (
+                len(original_checkpoints) + 2
+            )
+
+            assert (
+                recovered_checkpoints[:len(original_checkpoints)]
+                == original_checkpoints
+            )
+
+            with pytest.raises(OwnershipConflict):
+                store.check_run_fence(
+                    recovered.run_id,
+                    recovered.version,
+                    run.owner_id,
+                    run.owner_epoch,
+                )
+
+            assert store.check_run_fence(
+                recovered.run_id,
+                recovered.version,
+                new_owner,
+                recovered.owner_epoch,
+            ) == recovered
+
+        # execution progress must survive either crash boundary
+        for field in (
+            "attempted_model_rounds",
+            "completed_model_rounds",
+            "committed_tool_results",
+            "max_steps",
+        ):
+            assert (
+                getattr(recovered, field)
+                == getattr(run, field)
+            )
+
+        assert (
+            latest_checkpoint.raw_history
+            == checkpoint.raw_history
+        )
+
+        assert (
+            latest_checkpoint.round_metrics
+            == checkpoint.round_metrics
+        )
+
+        # verify the complete recovered execution state
+        plan = inspect_recovery_plan(
+            store,
+            run.run_id,
+            page_size=1,
+            **current,
+        )
+
+        expected_action = {
+            "before_model": NextAction.CALL_MODEL,
+            "tools_pending": (
+                NextAction.EXECUTE_PENDING_TOOLS
+            ),
+            "tool_results_committed": (
+                NextAction.CALL_MODEL
+            ),
+        }[scenario]
+
+        assert plan.next_action == expected_action
+
+        assert plan.remaining_rounds == (
+            run.max_steps
+            - run.attempted_model_rounds
+        )
+
+        assert not plan.execution_authorized
+
+        assert store.get_checkpoint(
+            checkpoint.checkpoint_id
+        ) == checkpoint
+
+import json
+import math
+import statistics
+import subprocess
+import sys
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from threading import Barrier
+from time import perf_counter_ns
+
+
+# process crash recovery
+
+
+_PHASE46_CRASH_SCRIPT = """
+import os
+import sys
+
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
+
+from devagent.memory.recovery_takeover import TakeoverApproval
+from devagent.memory.sqlite_store import SQLiteStore
+import devagent.memory.sqlite_store as sqlite_module
+
+
+path = sys.argv[1]
+run_id = UUID(sys.argv[2])
+new_owner = UUID(sys.argv[3])
+boundary = sys.argv[4]
+
+
+with SQLiteStore(path) as store:
+    run = store.get_run(run_id)
+    checkpoint = store.latest_checkpoint(run_id)
+
+    timestamp = run.lease_until + timedelta(seconds=1)
+
+    class FutureDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(
+                timestamp.timestamp(),
+                tz or timezone.utc,
+            )
+
+    sqlite_module.datetime = FutureDatetime
+
+    approval = TakeoverApproval(
+        run_id=run.run_id,
+        run_version=run.version,
+        previous_owner_id=run.owner_id,
+        previous_owner_epoch=run.owner_epoch,
+        checkpoint_id=checkpoint.checkpoint_id,
+        through_seq=checkpoint.through_seq,
+        new_owner_id=new_owner,
+        approved_until=timestamp + timedelta(minutes=2),
+        executor_quiescence="synthetic executor check",
+        external_operations_quiescence="synthetic operation check",
+        uncertain_side_effects="synthetic side effect check",
+    )
+
+    lease = FutureDatetime.fromtimestamp(
+        (timestamp + timedelta(minutes=5)).timestamp(),
+        timezone.utc,
+    )
+
+    original_save = store.save_checkpoint
+
+    if boundary == "after_first_checkpoint":
+
+        def crash_after_save(*args, **kwargs):
+            original_save(*args, **kwargs)
+
+            print(
+                "first checkpoint written",
+                flush=True,
+            )
+
+            os._exit(73)
+
+        store.save_checkpoint = crash_after_save
+
+    resumed, saved = store.takeover_run(
+        run_id,
+        approval,
+        lease,
+        current_config=run.execution_config,
+        current_max_steps=run.max_steps,
+        workspace=run.workspace,
+        current_system_prompt=(
+            checkpoint.original_system_prompt
+        ),
+        allow_sensitive=True,
+    )
+
+    assert resumed.owner_id == new_owner
+    assert saved.run_version == resumed.version
+
+    if boundary == "after_commit":
+        print("takeover committed", flush=True)
+        os._exit(74)
+
+    raise AssertionError("unexpected crash boundary")
+"""
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "after_first_checkpoint",
+        "after_commit",
+    ],
+)
+def test_phase46_process_crash(
+    tmp_path,
+    boundary,
+):
+    path = tmp_path / "crash.db"
+    new_owner = uuid4()
+
+    with SQLiteStore(path) as store:
+        run, checkpoint, current = make_plan_case(
+            store,
+            tmp_path,
+            scenario="tool_results_committed",
+        )
+
+        events_before = store.list_events(
+            run.run_id,
+            limit=1000,
+        )
+
+        checkpoints_before = store.list_checkpoints(
+            run.run_id,
+            limit=100,
+        )
+
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _PHASE46_CRASH_SCRIPT,
+            str(path),
+            str(run.run_id),
+            str(new_owner),
+            boundary,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    expected_code = (
+        73
+        if boundary == "after_first_checkpoint"
+        else 74
+    )
+
+    expected_message = (
+        "first checkpoint written"
+        if boundary == "after_first_checkpoint"
+        else "takeover committed"
+    )
+
+    assert process.returncode == expected_code, (
+        process.stdout,
+        process.stderr,
+    )
+
+    assert expected_message in process.stdout
+
+    with SQLiteStore(path) as store:
+        recovered = store.get_run(run.run_id)
+
+        saved = store.latest_checkpoint(
+            run.run_id
+        )
+
+        events = store.list_events(
+            run.run_id,
+            limit=1000,
+        )
+
+        checkpoints = store.list_checkpoints(
+            run.run_id,
+            limit=100,
+        )
+
+        if boundary == "after_first_checkpoint":
+            assert recovered == run
+            assert saved == checkpoint
+            assert events == events_before
+            assert checkpoints == checkpoints_before
+
+        else:
+            assert recovered.owner_id == new_owner
+
+            assert (
+                recovered.owner_epoch
+                == run.owner_epoch + 1
+            )
+
+            assert (
+                recovered.version
+                == run.version + 3
+            )
+
+            assert recovered.status == RunStatus.RUNNING
+
+            assert saved.run_version == recovered.version
+
+            assert events[:len(events_before)] == (
+                events_before
+            )
+
+            assert [
+                event.event_type
+                for event in events[-4:]
+            ] == [
+                EventType.RUN_INTERRUPTED,
+                EventType.CHECKPOINT_CREATED,
+                EventType.RUN_RESUMED,
+                EventType.CHECKPOINT_CREATED,
+            ]
+
+            assert len(checkpoints) == (
+                len(checkpoints_before) + 2
+            )
+
+            assert checkpoints[:len(checkpoints_before)] == (
+                checkpoints_before
+            )
+
+            with pytest.raises(OwnershipConflict):
+                store.check_run_fence(
+                    recovered.run_id,
+                    recovered.version,
+                    run.owner_id,
+                    run.owner_epoch,
+                )
+
+        # verify execution progress remains unchanged
+        for field in (
+            "attempted_model_rounds",
+            "completed_model_rounds",
+            "committed_tool_results",
+            "max_steps",
+        ):
+            assert getattr(recovered, field) == (
+                getattr(run, field)
+            )
+
+        assert saved.raw_history == checkpoint.raw_history
+
+        assert (
+            saved.round_metrics
+            == checkpoint.round_metrics
+        )
+
+        plan = inspect_recovery_plan(
+            store,
+            run.run_id,
+            **current,
+        )
+
+        assert plan.next_action == NextAction.CALL_MODEL
+
+        assert plan.remaining_rounds == (
+            run.max_steps
+            - run.attempted_model_rounds
+        )
+
+        assert not plan.execution_authorized
+
+
+# concurrent takeover
+
+
+def test_phase46_concurrent_takeover(
+    tmp_path,
+    monkeypatch,
+):
+    path = tmp_path / "concurrent.db"
+
+    with SQLiteStore(path) as store:
+        run, checkpoint, current = make_plan_case(
+            store,
+            tmp_path,
+            scenario="tool_results_committed",
+        )
+
+        events_before = store.list_events(
+            run.run_id,
+            limit=1000,
+        )
+
+    approval_one = make_takeover_approval(
+        run,
+        checkpoint,
+    )
+
+    approval_two = replace(
+        approval_one,
+        new_owner_id=uuid4(),
+    )
+
+    lease = freeze_takeover_clock(
+        monkeypatch,
+        run,
+    )
+
+    barrier = Barrier(2)
+
+    def compete(approval):
+        # each worker uses an independent connection
+        with SQLiteStore(
+            path,
+            busy_timeout_ms=10000,
+        ) as store:
+
+            barrier.wait(timeout=15)
+
+            try:
+                resumed, saved = store.takeover_run(
+                    run.run_id,
+                    approval,
+                    lease,
+                    allow_sensitive=True,
+                    **current,
+                )
+
+                return (
+                    "won",
+                    resumed.owner_id,
+                )
+
+            except InvalidRecoveryState:
+                return (
+                    "rejected",
+                    approval.new_owner_id,
+                )
+
+    with ThreadPoolExecutor(
+        max_workers=2
+    ) as executor:
+
+        futures = [
+            executor.submit(
+                compete,
+                approval,
+            )
+            for approval in (
+                approval_one,
+                approval_two,
+            )
+        ]
+
+        outcomes = [
+            future.result(timeout=30)
+            for future in futures
+        ]
+
+    winners = [
+        owner
+        for outcome, owner in outcomes
+        if outcome == "won"
+    ]
+
+    rejected = [
+        owner
+        for outcome, owner in outcomes
+        if outcome == "rejected"
+    ]
+
+    assert len(winners) == 1
+    assert len(rejected) == 1
+
+    with SQLiteStore(path) as store:
+        recovered = store.get_run(
+            run.run_id
+        )
+
+        saved = store.latest_checkpoint(
+            run.run_id
+        )
+
+        events = store.list_events(
+            run.run_id,
+            limit=1000,
+        )
+
+        assert recovered.owner_id == winners[0]
+
+        assert (
+            recovered.owner_epoch
+            == run.owner_epoch + 1
+        )
+
+        assert (
+            recovered.version
+            == run.version + 3
+        )
+
+        assert saved.run_version == recovered.version
+
+        # only one takeover must be committed
+        assert len(events) == (
+            len(events_before) + 4
+        )
+
+        for invalid_owner, epoch in (
+            (run.owner_id, run.owner_epoch),
+            (rejected[0], recovered.owner_epoch),
+        ):
+            with pytest.raises(OwnershipConflict):
+                store.check_run_fence(
+                    recovered.run_id,
+                    recovered.version,
+                    invalid_owner,
+                    epoch,
+                )
+
+        assert store.check_run_fence(
+            recovered.run_id,
+            recovered.version,
+            winners[0],
+            recovered.owner_epoch,
+        ) == recovered
+
+
+# approval and recovery safety
+
+
+def test_phase46_approval_expires_during_validation(
+    tmp_path,
+    monkeypatch,
+):
+    from devagent.memory import recovery_takeover
+
+    with SQLiteStore(
+        tmp_path / "approval.db"
+    ) as store:
+
+        run, checkpoint, current = make_plan_case(
+            store,
+            tmp_path,
+        )
+
+        approval = make_takeover_approval(
+            run,
+            checkpoint,
+        )
+
+        lease = freeze_takeover_clock(
+            monkeypatch,
+            run,
+        )
+
+        events_before = store.list_events(
+            run.run_id,
+            limit=1000,
+        )
+
+        original_validate = (
+            recovery_takeover.validate_takeover_candidate
+        )
+
+        def expire_after_validation(*args, **kwargs):
+            result = original_validate(
+                *args,
+                **kwargs,
+            )
+
+            timestamp = (
+                approval.approved_until
+                + timedelta(seconds=1)
+            )
+
+            class ExpiredDatetime(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return cls.fromtimestamp(
+                        timestamp.timestamp(),
+                        tz or timezone.utc,
+                    )
+
+            monkeypatch.setattr(
+                "devagent.memory.sqlite_store.datetime",
+                ExpiredDatetime,
+            )
+
+            return result
+
+        monkeypatch.setattr(
+            recovery_takeover,
+            "validate_takeover_candidate",
+            expire_after_validation,
+        )
+
+        with pytest.raises(
+            InvalidRecoveryState,
+            match="approval has expired",
+        ):
+            store.takeover_run(
+                run.run_id,
+                approval,
+                lease,
+                allow_sensitive=True,
+                **current,
+            )
+
+        assert store.get_run(run.run_id) == run
+
+        assert store.latest_checkpoint(
+            run.run_id
+        ) == checkpoint
+
+        assert store.list_events(
+            run.run_id,
+            limit=1000,
+        ) == events_before
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "same_owner",
+        "invalid_epoch",
+        "invalid_sequence",
+        "missing_evidence",
+        "naive_expiry",
+    ],
+)
+def test_phase46_invalid_takeover_approval(
+    tmp_path,
+    problem,
+):
+    with SQLiteStore(
+        tmp_path / "approval.db"
+    ) as store:
+
+        run, checkpoint, current = make_plan_case(
+            store,
+            tmp_path,
+        )
+
+        approval = make_takeover_approval(
+            run,
+            checkpoint,
+        )
+
+        changes = {
+            "same_owner": {
+                "new_owner_id": run.owner_id,
+            },
+            "invalid_epoch": {
+                "previous_owner_epoch": 0,
+            },
+            "invalid_sequence": {
+                "through_seq": 0,
+            },
+            "missing_evidence": {
+                "executor_quiescence": " ",
+            },
+            "naive_expiry": {
+                "approved_until": (
+                    approval.approved_until.replace(
+                        tzinfo=None
+                    )
+                ),
+            },
+        }[problem]
+
+        with pytest.raises(ValueError):
+            replace(
+                approval,
+                **changes,
+            )
+
+        assert store.get_run(run.run_id) == run
+
+
+def test_phase46_terminal_run_recovery(
+    tmp_path,
+    monkeypatch,
+):
+    with SQLiteStore(
+        tmp_path / "terminal.db"
+    ) as store:
+
+        run, checkpoint, current = make_plan_case(
+            store,
+            tmp_path,
+        )
+
+        target = transition_run(
+            run,
+            RunStatus.FAILED,
+        )
+
+        draft = checkpoint.model_copy(
+            deep=True,
+            update={
+                "checkpoint_id": uuid4(),
+                "checksum": None,
+                "run_version": target.version,
+                "run_status": target.status,
+            },
+        )
+
+        saved = store.save_checkpoint(
+            draft,
+            run.version,
+            run.owner_id,
+            run.owner_epoch,
+            run=target,
+            event=ExecutionEvent(
+                run_id=run.run_id,
+                seq=1,
+                event_type=EventType.RUN_FAILED,
+            ),
+            allow_sensitive=True,
+        )
+
+        failed = store.get_run(
+            run.run_id
+        )
+
+        expire_lease(
+            monkeypatch,
+            failed,
+        )
+
+        plan = inspect_recovery_plan(
+            store,
+            failed.run_id,
+            **current,
+        )
+
+        assert plan.next_action == NextAction.NONE
+
+        assert (
+            RecoveryBlocker.TERMINAL_RUN
+            in plan.blockers
+        )
+
+        assert not plan.takeover_candidate
+        assert not plan.execution_authorized
+
+        approval = make_takeover_approval(
+            failed,
+            saved,
+        )
+
+        lease = freeze_takeover_clock(
+            monkeypatch,
+            failed,
+        )
+
+        with pytest.raises(
+            InvalidRecoveryState,
+            match="unsupported takeover run status",
+        ):
+            store.takeover_run(
+                failed.run_id,
+                approval,
+                lease,
+                allow_sensitive=True,
+                **current,
+            )
+
+        assert store.get_run(
+            failed.run_id
+        ) == failed
+
+
+def test_phase46_approval_rejects_later_event(
+    tmp_path,
+    monkeypatch,
+):
+    with SQLiteStore(
+        tmp_path / "stale.db"
+    ) as store:
+
+        run, checkpoint, current = make_plan_case(
+            store,
+            tmp_path,
+        )
+
+        approval = make_takeover_approval(
+            run,
+            checkpoint,
+        )
+
+        # advance event history after approval creation
+        store.append_event(
+            ExecutionEvent(
+                run_id=run.run_id,
+                seq=1,
+                event_type=EventType.MODEL_STARTED,
+                round_number=1,
+            ),
+            run.owner_id,
+            run.owner_epoch,
+        )
+
+        events_before = store.list_events(
+            run.run_id,
+            limit=1000,
+        )
+
+        lease = freeze_takeover_clock(
+            monkeypatch,
+            run,
+        )
+
+        with pytest.raises(
+            InvalidRecoveryState,
+            match="current checkpoint",
+        ):
+            store.takeover_run(
+                run.run_id,
+                approval,
+                lease,
+                allow_sensitive=True,
+                **current,
+            )
+
+        assert store.get_run(run.run_id) == run
+
+        assert store.latest_checkpoint(
+            run.run_id
+        ) == checkpoint
+
+        assert store.list_events(
+            run.run_id,
+            limit=1000,
+        ) == events_before
+
+
+def test_phase46_failed_tool_blocks_takeover(
+    tmp_path,
+    monkeypatch,
+):
+    with SQLiteStore(
+        tmp_path / "failed-tool.db"
+    ) as store:
+
+        run, checkpoint, current = make_plan_case(
+            store,
+            tmp_path,
+            scenario="tool_in_flight",
+        )
+
+        result = {
+            "role": "tool",
+            "tool_call_id": (
+                checkpoint.in_flight_tool_call_id
+            ),
+            "content": (
+                '{"ok":false,"error":"synthetic failure"}'
+            ),
+        }
+
+        target = transition_run(
+            run,
+            RunStatus.RUNNING,
+        ).model_copy(
+            update={
+                "committed_tool_results": (
+                    run.committed_tool_results + 1
+                ),
+            }
+        )
+
+        draft = checkpoint.model_copy(
+            deep=True,
+            update={
+                "checkpoint_id": uuid4(),
+                "checksum": None,
+                "run_version": target.version,
+                "run_status": target.status,
+                "execution_cursor": (
+                    "tool_results_committed"
+                ),
+                "raw_history": [
+                    *checkpoint.raw_history,
+                    result,
+                ],
+                "committed_tool_results": [
+                    *checkpoint.committed_tool_results,
+                    result,
+                ],
+                "committed_tool_count": (
+                    target.committed_tool_results
+                ),
+                "in_flight_operation_id": None,
+                "in_flight_tool_call_id": None,
+            },
+        )
+
+        saved = store.save_checkpoint(
+            draft,
+            run.version,
+            run.owner_id,
+            run.owner_epoch,
+            run=target,
+            event=ExecutionEvent(
+                run_id=run.run_id,
+                seq=1,
+                event_type=EventType.TOOL_FAILED,
+                operation_id=(
+                    checkpoint.in_flight_operation_id
+                ),
+                round_number=checkpoint.current_round,
+                tool_call_id=(
+                    checkpoint.in_flight_tool_call_id
+                ),
+                payload={
+                    "outcome": "error",
+                    "error_type": "SyntheticError",
+                },
+            ),
+            allow_sensitive=True,
+        )
+
+        current_run = store.get_run(
+            run.run_id
+        )
+
+        expire_lease(
+            monkeypatch,
+            current_run,
+        )
+
+        plan = inspect_recovery_plan(
+            store,
+            run.run_id,
+            **current,
+        )
+
+        assert len(plan.tool_report.failed_tools) == 1
+
+        assert (
+            RecoveryBlocker.FAILED_TOOL_REVIEW
+            in plan.blockers
+        )
+
+        assert not plan.takeover_candidate
+        assert not plan.execution_authorized
+
+        approval = make_takeover_approval(
+            current_run,
+            saved,
+        )
+
+        lease = freeze_takeover_clock(
+            monkeypatch,
+            current_run,
+        )
+
+        with pytest.raises(
+            InvalidRecoveryState,
+            match="failed_tool_review",
+        ):
+            store.takeover_run(
+                run.run_id,
+                approval,
+                lease,
+                allow_sensitive=True,
+                **current,
+            )
+
+        assert store.get_run(
+            run.run_id
+        ) == current_run
+
+
+# recovery performance benchmark
+
+
+def test_phase46_recovery_benchmark(
+    tmp_path,
+):
+    scenarios = [
+        "before_model",
+        "model_in_flight",
+        "tools_pending",
+        "tool_in_flight",
+        "tool_results_committed",
+    ]
+
+    repeats = 10
+    results = []
+
+    expected_actions = {
+        "before_model": NextAction.CALL_MODEL,
+        "model_in_flight": NextAction.NONE,
+        "tools_pending": (
+            NextAction.EXECUTE_PENDING_TOOLS
+        ),
+        "tool_in_flight": NextAction.NONE,
+        "tool_results_committed": (
+            NextAction.CALL_MODEL
+        ),
+    }
+
+    for scenario in scenarios:
+
+        root = tmp_path / scenario
+        root.mkdir()
+
+        path = root / "benchmark.db"
+
+        # create and persist the synthetic workload
+        with SQLiteStore(path) as store:
+            run, checkpoint, current = make_plan_case(
+                store,
+                root,
+                scenario=scenario,
+            )
+
+        samples = []
+
+        with SQLiteStore(path) as store:
+
+            events = store.list_events(
+                run.run_id,
+                limit=1000,
+            )
+
+            checkpoints = store.list_checkpoints(
+                run.run_id,
+                limit=100,
+            )
+
+            # warm up the recovery path
+            inspect_recovery_plan(
+                store,
+                run.run_id,
+                **current,
+            )
+
+            for _ in range(repeats):
+
+                started = perf_counter_ns()
+
+                plan = inspect_recovery_plan(
+                    store,
+                    run.run_id,
+                    **current,
+                )
+
+                elapsed_ms = (
+                    perf_counter_ns() - started
+                ) / 1_000_000
+
+                assert plan.next_action == (
+                    expected_actions[scenario]
+                )
+
+                assert plan.remaining_rounds == (
+                    run.max_steps
+                    - run.attempted_model_rounds
+                )
+
+                assert not plan.execution_authorized
+
+                samples.append(elapsed_ms)
+
+            # verify benchmark inspection has no side effects
+            assert store.get_run(
+                run.run_id
+            ) == run
+
+            assert store.latest_checkpoint(
+                run.run_id
+            ) == checkpoint
+
+            assert store.list_events(
+                run.run_id,
+                limit=1000,
+            ) == events
+
+        ordered = sorted(samples)
+
+        p95_index = (
+            math.ceil(0.95 * len(ordered)) - 1
+        )
+
+        # measure retained database size after normal close
+        database_bytes = path.stat().st_size
+
+        wal_path = path.with_name(
+            path.name + "-wal"
+        )
+
+        if wal_path.exists():
+            database_bytes += (
+                wal_path.stat().st_size
+            )
+
+        results.append({
+            "scenario": scenario,
+            "samples": repeats,
+            "correct_inspections": len(samples),
+            "mean_ms": round(
+                statistics.mean(samples),
+                3,
+            ),
+            "p50_ms": round(
+                statistics.median(samples),
+                3,
+            ),
+            "p95_ms": round(
+                ordered[p95_index],
+                3,
+            ),
+            "max_ms": round(
+                max(samples),
+                3,
+            ),
+            "event_count": len(events),
+            "checkpoint_count": len(checkpoints),
+            "database_bytes": database_bytes,
+        })
+
+    summary = {
+        "scenario_count": len(scenarios),
+        "total_inspections": (
+            len(scenarios) * repeats
+        ),
+        "correct_inspections": sum(
+            result["correct_inspections"]
+            for result in results
+        ),
+        "results": results,
+    }
+
+    print(
+        "\nRECOVERY_BENCHMARK\n"
+        + json.dumps(
+            summary,
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+
+    assert summary["correct_inspections"] == (
+        summary["total_inspections"]
+    )
