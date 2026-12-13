@@ -6,7 +6,13 @@ from uuid import UUID
 
 from devagent.memory.models import Checkpoint, ExecutionEvent, Run, Session
 from devagent.runtime.state import RecoveryAuthorization
+from pathlib import Path
+from typing import TYPE_CHECKING
 
+from devagent.memory.models import ExecutionConfig
+
+if TYPE_CHECKING:
+    from devagent.memory.recovery_takeover import TakeoverApproval
 
 class StorageError(RuntimeError):
     """A sanitized storage operation failure."""
@@ -57,6 +63,40 @@ class ExecutionStore(Protocol):
     def get_run(self, run_id: UUID) -> Run: ...
     def list_runs(self, session_id: UUID) -> list[Run]: ...
     def acquire_run(self, run_id: UUID, expected_version: int, owner_id: UUID, lease_until: datetime) -> Run: ...
+    def check_run_fence(
+        self,
+        run_id: UUID,
+        expected_version: int,
+        owner_id: UUID,
+        owner_epoch: int,
+    ) -> Run: ...
+
+    def renew_run_lease(
+        self,
+        run_id: UUID,
+        expected_version: int,
+        owner_id: UUID,
+        owner_epoch: int,
+        lease_until: datetime,
+        *,
+        allow_sensitive: bool = False,
+    ) -> tuple[Run, Checkpoint]: ...
+    def takeover_run(
+        self,
+        run_id: UUID,
+        approval: "TakeoverApproval",
+        lease_until: datetime,
+        *,
+        current_config: ExecutionConfig,
+        current_max_steps: int,
+        workspace: str | Path,
+        current_system_prompt: str,
+        current_skill_digest: str | None = None,
+        current_embedding_model: str | None = None,
+        allow_sensitive: bool = False,
+    ) -> tuple[Run, Checkpoint]: ...
+
+    
     def update_run(self, run: Run, expected_version: int, owner_id: UUID, owner_epoch: int,
                    recovery: RecoveryAuthorization | None = None) -> Run: ...
     def create_run_with_event(self, run: Run, event: ExecutionEvent) -> ExecutionEvent: ...

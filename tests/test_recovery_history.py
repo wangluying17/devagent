@@ -16,11 +16,14 @@ def run_id():
     return uuid4()
 
 
+CHECKPOINT_ID = uuid4()
+
+
 def make_checkpoint(run_id, sequence=5):
-    # create minimal synthetic checkpoint evidence
     return SimpleNamespace(
         run_id=run_id,
-        sequence=sequence,
+        checkpoint_id=CHECKPOINT_ID,
+        through_seq=sequence,
     )
 
 
@@ -29,13 +32,14 @@ def make_event(
     sequence,
     event_type=EventType.CHECKPOINT_CREATED,
 ):
-    # create minimal synthetic event evidence
     return SimpleNamespace(
         run_id=run_id,
-        sequence=sequence,
+        seq=sequence,
         event_type=event_type,
+        payload={
+            "checkpoint_id": str(CHECKPOINT_ID),
+        },
     )
-
 
 def test_checkpoint_at_tip(run_id):
     checkpoint = make_checkpoint(run_id)
@@ -60,7 +64,7 @@ def test_checkpoint_has_later_events(run_id):
         make_event(
             run_id,
             6,
-            EventType.RUN_CREATED,
+            EventType.MODEL_STARTED,
         ),
     ]
 
@@ -127,7 +131,7 @@ def test_wrong_anchor_event_type(run_id):
         make_event(
             run_id,
             5,
-            EventType.RUN_CREATED,
+            EventType.MODEL_STARTED,
         ),
     ]
 
@@ -164,4 +168,16 @@ def test_later_event_belongs_to_different_run(run_id):
         assess_checkpoint_history(
             checkpoint=checkpoint,
             events=events,
+        )
+
+def test_wrong_checkpoint_anchor_identifier(run_id):
+    checkpoint = make_checkpoint(run_id)
+    event = make_event(run_id, 5)
+
+    event.payload["checkpoint_id"] = str(uuid4())
+
+    with pytest.raises(InvalidRecoveryState):
+        assess_checkpoint_history(
+            checkpoint=checkpoint,
+            events=[event],
         )

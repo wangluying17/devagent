@@ -7,7 +7,12 @@ import os
 from pathlib import Path
 import sqlite3
 from uuid import UUID, uuid4
+from typing import TYPE_CHECKING
 
+from devagent.memory.models import ExecutionConfig
+
+if TYPE_CHECKING:
+    from devagent.memory.recovery_takeover import TakeoverApproval
 from pydantic import ValidationError
 
 from devagent.memory.models import Checkpoint, EventType, ExecutionEvent, Run, RunStatus, Session
@@ -355,6 +360,423 @@ class SQLiteStore:
             raise OwnershipConflict("Run ownership unavailable")
         return new
 
+    def check_run_fence(
+        self,
+        run_id: UUID,
+        expected_version: int,
+        owner_id: UUID,
+        owner_epoch: int,
+    ) -> Run:
+        """check current ownership without authorizing external effects."""
+
+        if (
+            not isinstance(run_id, UUID)
+            or run_id.int == 0
+            or not isinstance(owner_id, UUID)
+            or owner_id.int == 0
+            or type(expected_version) is not int
+            or expected_version < 0
+            or type(owner_epoch) is not int
+            or owner_epoch < 0
+        ):
+            raise ValueError("Invalid execution fence")
+
+        current = self.get_run(run_id)
+
+        if current.version != expected_version:
+            raise VersionConflict(
+                "Run version conflict"
+            )
+
+        self._check_owner(
+            current,
+            owner_id,
+            owner_epoch,
+        )
+
+        if current.status not in {
+            RunStatus.PENDING,
+            RunStatus.RUNNING,
+            RunStatus.WAITING_TOOL,
+        }:
+            raise OwnershipConflict(
+                "Run is not in an executable state"
+            )
+
+        return current
+
+    @_atomic_write
+    def renew_run_lease(
+        self,
+        run_id: UUID,
+        expected_version: int,
+        owner_id: UUID,
+        owner_epoch: int,
+        lease_until: datetime,
+        *,
+        allow_sensitive: bool = False,
+    ) -> tuple[Run, Checkpoint]:
+        """renew ownership and refresh its checkpoint atomically."""
+
+        if allow_sensitive is not True:
+            raise IntegrityViolation(
+                "Explicit checkpoint persistence authorization required"
+            )
+
+        old = self.check_run_fence(
+            run_id,
+            expected_version,
+            owner_id,
+            owner_epoch,
+        )
+
+        # validate the requested lease
+        if (
+            not isinstance(lease_until, datetime)
+            or lease_until.tzinfo is None
+            or lease_until.utcoffset()
+            != timezone.utc.utcoffset(None)
+        ):
+            raise ValueError(
+                "Lease must use UTC"
+            )
+
+        if lease_until <= old.lease_until:
+            raise ValueError(
+                "New lease must extend the current lease"
+            )
+
+        # require a complete checkpoint at the current event boundary
+        checkpoint = self.latest_checkpoint(run_id)
+
+        if checkpoint is None:
+            raise IntegrityViolation(
+                "Lease renewal requires a checkpoint"
+            )
+
+        latest = self.latest_event(run_id)
+
+        if (
+            latest is None
+            or latest.seq != checkpoint.through_seq
+        ):
+            raise IntegrityViolation(
+                "Lease renewal requires current event history"
+            )
+
+        if (
+            checkpoint.run_version != old.version
+            or checkpoint.run_status != old.status
+            or checkpoint.max_steps != old.max_steps
+            or checkpoint.attempted_model_rounds
+            != old.attempted_model_rounds
+            or checkpoint.completed_model_rounds
+            != old.completed_model_rounds
+            or checkpoint.committed_tool_count
+            != old.committed_tool_results
+        ):
+            raise IntegrityViolation(
+                "Lease renewal requires a matching checkpoint"
+            )
+
+        # recheck ownership immediately before the database update
+        self._check_owner(
+            old,
+            owner_id,
+            owner_epoch,
+        )
+
+        now = datetime.now(timezone.utc)
+
+        if old.lease_until <= now:
+            raise OwnershipConflict(
+                "Run lease has expired"
+            )
+
+        new = Run.model_validate({
+            **old.model_dump(),
+            "version": old.version + 1,
+            "lease_until": lease_until,
+            "updated_at": max(
+                now,
+                old.updated_at,
+            ),
+        })
+
+        # compare and swap inside the existing write transaction
+        cursor = self._execute(
+            "UPDATE runs SET version=?, data=? "
+            "WHERE run_id=? AND version=? "
+            "AND owner_id=? AND owner_epoch=?",
+            (
+                new.version,
+                new.to_json(),
+                str(run_id),
+                expected_version,
+                str(owner_id),
+                owner_epoch,
+            ),
+        )
+
+        if cursor.rowcount != 1:
+            raise OwnershipConflict(
+                "Lease renewal lost execution ownership"
+            )
+
+        # refresh the checkpoint without changing execution progress
+        draft = checkpoint.model_copy(
+            deep=True,
+            update={
+                "checkpoint_id": uuid4(),
+                "created_at": max(
+                    now,
+                    checkpoint.created_at,
+                ),
+                "run_version": new.version,
+                "checksum": None,
+            },
+        )
+
+        saved = self.save_checkpoint(
+            draft,
+            new.version,
+            owner_id,
+            owner_epoch,
+            allow_sensitive=True,
+        )
+
+        # retain the original owner and fencing epoch
+        self._check_owner(
+            new,
+            owner_id,
+            owner_epoch,
+        )
+
+        return new, saved
+    
+    @_atomic_write
+    def takeover_run(
+        self,
+        run_id: UUID,
+        approval: "TakeoverApproval",
+        lease_until: datetime,
+        *,
+        current_config: ExecutionConfig,
+        current_max_steps: int,
+        workspace: str | Path,
+        current_system_prompt: str,
+        current_skill_digest: str | None = None,
+        current_embedding_model: str | None = None,
+        allow_sensitive: bool = False,
+    ) -> tuple[Run, Checkpoint]:
+        """transfer ownership and restore a safe boundary atomically."""
+
+        from devagent.memory.recovery import InvalidRecoveryState
+        from devagent.memory.recovery_takeover import (
+            TakeoverApproval,
+            validate_takeover_candidate,
+        )
+
+        if allow_sensitive is not True:
+            raise IntegrityViolation(
+                "Explicit checkpoint persistence authorization required"
+            )
+
+        if not isinstance(approval, TakeoverApproval):
+            raise InvalidRecoveryState(
+                "takeover approval is required"
+            )
+
+        old = self.get_run(run_id)
+
+        now = datetime.now(timezone.utc)
+
+        if (
+            not isinstance(lease_until, datetime)
+            or lease_until.tzinfo is None
+            or lease_until.utcoffset()
+            != timezone.utc.utcoffset(None)
+            or lease_until <= now
+        ):
+            raise ValueError(
+                "New lease must expire in the future in UTC"
+            )
+
+        # validate the exact recovery snapshot
+        checkpoint = validate_takeover_candidate(
+            self,
+            run=old,
+            approval=approval,
+            now=now,
+            current_config=current_config,
+            current_max_steps=current_max_steps,
+            workspace=workspace,
+            current_system_prompt=current_system_prompt,
+            current_skill_digest=current_skill_digest,
+            current_embedding_model=current_embedding_model,
+        )
+
+        self._require_created(run_id)
+        self._require_status_consistent(old)
+
+        # recheck time-sensitive conditions before transferring
+        now = datetime.now(timezone.utc)
+
+        if approval.approved_until <= now:
+            raise InvalidRecoveryState(
+                "takeover approval has expired"
+            )
+
+        if old.lease_until is None or old.lease_until > now:
+            raise OwnershipConflict(
+                "Previous owner still holds an active lease"
+            )
+
+        if lease_until <= now:
+            raise OwnershipConflict(
+                "New lease has already expired"
+            )
+
+        # increment the fencing epoch exactly once
+        transferred = Run.model_validate({
+            **old.model_dump(),
+            "owner_id": approval.new_owner_id,
+            "owner_epoch": old.owner_epoch + 1,
+            "lease_until": lease_until,
+            "version": old.version + 1,
+            "updated_at": max(now, old.updated_at),
+        })
+
+        # atomically replace the previous execution owner
+        cursor = self._execute(
+            "UPDATE runs "
+            "SET version=?, owner_id=?, owner_epoch=?, data=? "
+            "WHERE run_id=? AND version=? "
+            "AND owner_id=? AND owner_epoch=? AND status=?",
+            (
+                transferred.version,
+                str(transferred.owner_id),
+                transferred.owner_epoch,
+                transferred.to_json(),
+                str(run_id),
+                old.version,
+                str(old.owner_id),
+                old.owner_epoch,
+                old.status.value,
+            ),
+        )
+
+        if cursor.rowcount != 1:
+            raise OwnershipConflict(
+                "Takeover lost ownership compare-and-swap"
+            )
+
+        current = transferred
+        saved = checkpoint
+
+        new_owner = transferred.owner_id
+        new_epoch = transferred.owner_epoch
+
+        def save_transition(destination, event_type, recovery=None):
+            nonlocal current, saved
+
+            timestamp = max(
+                datetime.now(timezone.utc),
+                current.updated_at,
+            )
+
+            target = transition_run(
+                current,
+                destination,
+                now=timestamp,
+                recovery=recovery,
+            )
+
+            draft = saved.model_copy(
+                deep=True,
+                update={
+                    "checkpoint_id": uuid4(),
+                    "created_at": max(
+                        timestamp,
+                        saved.created_at,
+                    ),
+                    "run_version": target.version,
+                    "run_status": target.status,
+                    "checksum": None,
+                },
+            )
+
+            execution_event = ExecutionEvent(
+                run_id=run_id,
+                seq=1,
+                event_type=event_type,
+                operation_id=uuid4(),
+            )
+
+            saved = self.save_checkpoint(
+                draft,
+                current.version,
+                new_owner,
+                new_epoch,
+                run=target,
+                event=execution_event,
+                recovery=recovery,
+                allow_sensitive=True,
+            )
+
+            current = self.get_run(run_id)
+
+        # record interruption if the previous worker was running
+        if current.status == RunStatus.RUNNING:
+            save_transition(
+                RunStatus.INTERRUPTED,
+                EventType.RUN_INTERRUPTED,
+            )
+
+        # bind recovery authorization to the new intermediate version
+        authorization = RecoveryAuthorization(
+            run_id=current.run_id,
+            run_version=current.version,
+            executor_quiescence=(
+                approval.executor_quiescence
+            ),
+            external_operations_quiescence=(
+                approval.external_operations_quiescence
+            ),
+            exclusive_ownership=(
+                f"sqlite-cas:{new_owner}:{new_epoch}"
+            ),
+            workspace_and_config=(
+                f"{checkpoint.configuration_fingerprint}:"
+                f"{checkpoint.workspace_fingerprint}"
+            ),
+            checkpoint_integrity=(
+                f"checkpoint:{saved.checkpoint_id}"
+            ),
+            uncertain_side_effects=(
+                approval.uncertain_side_effects
+            ),
+        )
+
+        # resume the logical run state under the new owner
+        save_transition(
+            RunStatus.RUNNING,
+            EventType.RUN_RESUMED,
+            recovery=authorization,
+        )
+
+        if approval.approved_until <= datetime.now(timezone.utc):
+            raise InvalidRecoveryState(
+                "takeover approval has expired"
+            )
+
+        self._check_owner(
+            current,
+            new_owner,
+            new_epoch,
+        )
+
+        return current, saved
     @_atomic_write
     def update_run(self, run: Run, expected_version: int, owner_id: UUID, owner_epoch: int,
                    recovery: RecoveryAuthorization | None = None) -> Run:
