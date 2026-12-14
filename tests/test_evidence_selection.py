@@ -25,6 +25,20 @@ HYBRID_RANGES = [
 
 def test_hybrid_real_mcp_evidence_replay(monkeypatch, capsys):
     workspace = Path(__file__).resolve().parents[1] / "src" / "devagent"
+    source_lines = (workspace / "runtime" / "loop.py").read_text(encoding="utf-8").splitlines()
+    def locate(text):
+        matches = [number for number, line in enumerate(source_lines, 1) if line.strip() == text]
+        assert len(matches) == 1
+        return matches[0]
+
+    targets = {locate("if not tool_calls:"), locate("raise EmptyModelResponse()"),
+               locate("if contains_tool_protocol(content):"), locate("raise InvalidFinalResponse()"),
+               locate("return content"),
+               locate("if self.steps >= self.max_steps:"),
+               locate("raise MaxStepsExceeded(self.max_steps)")}
+    target_range = (max(1, min(targets) - 10), max(targets) + 10)
+    assert target_range[1] - target_range[0] + 1 <= 100
+    ranges = HYBRID_RANGES[:-1] + [[target_range, (1, 100)]]
     captured = {}
     original = runtime_loop.build_finalization_context
 
@@ -60,7 +74,7 @@ def test_hybrid_real_mcp_evidence_replay(monkeypatch, capsys):
                         "name": "mcp__filesystem__read_file",
                         "arguments": json.dumps({"path": "runtime/loop.py", "start_line": start, "end_line": end}),
                     },
-                } for index, (start, end) in enumerate(HYBRID_RANGES[number - 1])]
+                } for index, (start, end) in enumerate(ranges[number - 1])]
                 return {"role": "assistant", "content": None, "tool_calls": calls}
             return {"role": "assistant", "content": "Evidence reviewed."}
 
@@ -85,7 +99,7 @@ def test_hybrid_real_mcp_evidence_replay(monkeypatch, capsys):
     assert count_request_tokens(final, [], Utf8TokenEstimator()) <= 9952
     selected_records = json.loads(final[1]["content"].split("\n", 3)[-1])
     selected = {number for record in selected_records if record.get("path") == "runtime/loop.py" for number in range(record["start_line"], record["end_line"] + 1)}
-    print("extracted count", len(extracted), "selected count", len(selected), "selected targets", sorted(selected & {316, 319, 348}), "omitted", captured["result"].omitted)
+    print("extracted count", len(extracted), "selected count", len(selected), "selected targets", sorted(selected & targets), "omitted", captured["result"].omitted)
     print("selected ranges", sorted((r["start_line"], r["end_line"]) for r in selected_records if r.get("path") == "runtime/loop.py"))
     print("diagnostics", captured["result"].summary().candidates, captured["result"].selected, captured["result"].omitted, captured["result"].duplicates, captured["result"].selected_tokens, captured["result"].input_tokens)
     assert "=== Finalization Evidence Diagnostics ===" in output.err
@@ -97,8 +111,8 @@ def test_hybrid_real_mcp_evidence_replay(monkeypatch, capsys):
             if record.get("path") == "runtime/loop.py":
                 actual_lines = (workspace / "runtime" / "loop.py").read_text(encoding="utf-8").splitlines()
                 assert record["content"].split("\n") == actual_lines[record["start_line"] - 1:record["end_line"]]
-    assert {316, 319, 348} <= extracted
-    assert {302, 313, 316, 318, 319, 348} <= selected
+    assert targets <= extracted
+    assert targets <= selected
 
 
 def _add_read(history, index, path, start, end, content, ok=True, mcp=False):
