@@ -28,7 +28,18 @@ dist/
 logs/
 workspaces/
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+.devagent/state/
 
 # Distribution / packaging
 .Python
@@ -247,3 +258,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# persistent execution and local approval files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+takeover-approval*.json

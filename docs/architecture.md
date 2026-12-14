@@ -104,3 +104,148 @@ invented. Response and evidence quality still need independent review.
 Offline tests use fake model providers and embeddings and include real local
 MCP subprocess integration. Real API experiments are separately reported in
 the evaluation documents and are not run by the offline test suite.
+
+## Persistent Runtime Architecture (v0.4.0)
+
+### Component overview
+
+```mermaid
+flowchart TD
+    CLI[State CLI] --> Harness[Agent Harness]
+    Harness --> Agent[Agent Loop]
+    Agent --> Context[Context Engine]
+    Agent --> Provider[Model Provider]
+    Agent --> Tools[Local or MCP Tools]
+    Agent --> Persistence[Persistence Controller]
+
+    Persistence --> Store[Execution Store]
+    Store --> SQLite[(SQLite)]
+
+    SQLite --> Session[Session]
+    SQLite --> Run[Run]
+    SQLite --> Event[Execution Event]
+    SQLite --> Checkpoint[Checkpoint]
+
+    Recovery[Recovery Engine] --> Store
+    Recovery --> Validation[Recovery Validation]
+    Recovery --> Takeover[Approved Ownership Takeover]
+    Takeover --> Persistence
+```
+
+### Data model
+
+| Entity | Responsibility |
+|---|---|
+| Session | Groups related execution runs |
+| Run | Stores execution status, budget and ownership |
+| ExecutionEvent | Records lifecycle transitions and operation metadata |
+| Checkpoint | Stores validated recoverable execution snapshots |
+
+Session reuse groups tasks without automatically
+injecting historical conversations into model requests.
+
+### Execution state machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> RUNNING
+    PENDING --> INTERRUPTED
+    PENDING --> FAILED
+    RUNNING --> WAITING_TOOL
+    WAITING_TOOL --> RUNNING
+    RUNNING --> COMPLETED
+    RUNNING --> FAILED
+    WAITING_TOOL --> FAILED
+    RUNNING --> INTERRUPTED
+    WAITING_TOOL --> INTERRUPTED
+    INTERRUPTED --> RUNNING: Validated recovery
+    INTERRUPTED --> FAILED
+    COMPLETED --> [*]
+    FAILED --> [*]
+```
+
+### Durable operation boundaries
+
+Model and tool operations follow an intent-and-result
+persistence protocol.
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Store
+    participant External as Model or Tool
+
+    Agent->>Store: Persist operation intent and checkpoint
+    Store-->>Agent: Commit successful
+    Agent->>External: Invoke operation
+    External-->>Agent: Return response
+    Agent->>Store: Persist result and updated checkpoint
+    Store-->>Agent: Commit successful
+```
+
+If execution stops between intent persistence and result
+persistence, the operation outcome is treated as unknown.
+
+Unknown outcomes are not interpreted as successful or
+automatically replayable.
+
+### Recovery pipeline
+
+```mermaid
+flowchart TD
+    A[Load persisted run] --> B[Validate checkpoint]
+    B --> C[Validate event history]
+    C --> D[Recover model round budget]
+    D --> E[Recover committed and pending tools]
+    E --> F[Verify execution configuration]
+    F --> G[Verify workspace fingerprint]
+    G --> H[Assess ownership and lease]
+    H --> I{Recovery blockers}
+    I -->|Present| J[Reject or require reconciliation]
+    I -->|Absent| K[External approval]
+    K --> L[Transactional ownership takeover]
+    L --> M[Restore execution history]
+    M --> N[Continue Agent Loop]
+```
+
+### Concurrency control
+
+The SQLite execution store uses:
+
+- BEGIN IMMEDIATE transactions
+- Optimistic version checks
+- Ownership identifiers
+- Monotonically increasing fencing epochs
+- Expiring execution leases
+- Atomic checkpoint and lifecycle event persistence
+
+Ownership takeover preserves committed execution
+progress and increments the fencing epoch.
+
+Lease expiration alone does not prove executor
+quiescence or external operation termination.
+
+### Context preservation
+
+Persistent checkpoints retain original conversation
+history, selected initial retrieval evidence, committed
+model responses, tool results and round metrics.
+
+Transient context compression remains separate from
+the original durable execution history.
+
+Recovery preserves the original model-round budget.
+
+### Architectural limitations
+
+- No independently authenticated takeover approvals
+- No exactly-once external execution guarantee
+- No distributed process termination mechanism
+- No encrypted execution database
+- No atomic filesystem snapshot
+- No automatic cross-task semantic memory
+- No automatic replay of unknown external operations
+
+Write-capable coding tools and sandboxed execution
+are handled in subsequent application development.

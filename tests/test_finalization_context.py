@@ -130,6 +130,10 @@ def test_initial_retrieval_evidence_is_included_without_mutation():
 def test_real_runtime_mcp_finalization_is_protocol_free(mode, monkeypatch, capsys):
     workspace = Path(__file__).resolve().parents[1] / "src" / "devagent"
     original = (workspace / "runtime" / "loop.py").read_text(encoding="utf-8")
+    lines = original.splitlines()
+    default_step_line = next(i for i, line in enumerate(lines, 1) if "max_steps: int = 8" in line)
+    read_start = max(1, default_step_line - 30)
+    read_end = default_step_line + 30
 
     class FakeEmbedding:
         def embed_documents(self, texts):
@@ -151,7 +155,7 @@ def test_real_runtime_mcp_finalization_is_protocol_free(mode, monkeypatch, capsy
                 return {"role": "assistant", "content": None, "tool_calls": [{
                     "id": f"call_{len(self.calls)}", "type": "function", "function": {
                         "name": "mcp__filesystem__read_file",
-                        "arguments": json.dumps({"path": "runtime/loop.py", "start_line": 1, "end_line": 121}),
+                        "arguments": json.dumps({"path": "runtime/loop.py", "start_line": read_start, "end_line": read_end}),
                     },
                 }]}
             return {"role": "assistant", "content": "Evidence reviewed; remaining details need verification."}

@@ -136,7 +136,121 @@ cp .env.example .env
 Configure your DeepSeek API key in `.env`.
 
 Never commit API keys, private credentials, or personal data.
+## Persistent Execution and Recovery
 
+DevAgent v0.4.0 introduces an opt-in persistent execution
+runtime with SQLite-backed state management and
+checkpoint-based task recovery.
+
+### Core capabilities
+
+- Persistent sessions and execution runs
+- Explicit execution state machine
+- Transactional event logging
+- Integrity-checked execution checkpoints
+- Model and tool invocation tracking
+- Preservation of model-round budgets and token usage
+- Lease renewal and database-level fencing
+- Approval-based ownership takeover
+- Recovery from supported execution boundaries
+- Session inspection and committed answer retrieval
+
+Previously committed model responses and tool results
+are restored rather than automatically replayed.
+
+Unknown external operation outcomes require manual
+reconciliation.
+
+### Persistent execution
+
+```bash
+devagent state run "Find the bug in calculator.py" \
+  --workspace examples/calculator \
+  --state-db "$HOME/.devagent/state.db" \
+  --allow-sensitive \
+  --mcp \
+  --retrieval bm25 \
+  --token-budget 12000 \
+  --skill bug-fixer
+```
+
+### Session and run management
+
+```bash
+devagent state sessions \
+  --state-db "$HOME/.devagent/state.db"
+
+devagent state runs SESSION_ID \
+  --state-db "$HOME/.devagent/state.db"
+
+devagent state inspect RUN_ID \
+  --state-db "$HOME/.devagent/state.db"
+
+devagent state answer RUN_ID \
+  --state-db "$HOME/.devagent/state.db"
+```
+
+### Approved recovery
+
+```bash
+devagent state resume RUN_ID \
+  --state-db "$HOME/.devagent/state.db" \
+  --approval-file /path/to/approval.json \
+  --allow-sensitive
+```
+
+Recovery validates the execution history, checkpoint,
+configuration, workspace, ownership and remaining
+model-round budget before continuing.
+
+See [Persistent CLI](docs/cli-persistence.md) for
+approval requirements and usage instructions.
+
+### Reliability evaluation
+
+The recovery engine is evaluated using:
+
+- Transaction rollback tests
+- Independent subprocess termination
+- Concurrent ownership takeover
+- Stale owner and approval rejection
+- Checkpoint integrity validation
+- Recovery-plan inspection benchmarks
+- Offline runtime resumption tests
+
+See [Recovery Evaluation](docs/evaluation/recovery-baseline.md).
+
+### Safety boundaries
+
+Persistence is explicitly opt-in.
+
+Local execution databases are not encrypted by DevAgent.
+
+Database fencing does not stop external processes or
+guarantee exactly-once external execution.
+
+Recovery approval relies on trusted operator attestations.
+
+The persistent runtime currently supports read-only
+filesystem tools.
+
+Session grouping does not automatically provide
+cross-task semantic memory.
+
+## 持久化执行与断点恢复
+
+v0.4.0 引入基于 SQLite 的持久化执行框架，支持
+Session、Run、Event 和 Checkpoint 管理。
+
+系统通过事务、版本 CAS、租约和 Fencing Epoch
+实现数据库层面的并发控制与执行所有权管理。
+
+任务在符合恢复条件的执行边界中断后，可以复用
+已提交的模型响应和工具结果，并保留剩余执行预算。
+
+未知外部操作结果不会被自动重试，而是要求人工核对。
+
+持久化功能默认关闭，需要用户显式授权。
 ## Quick Start
 
 Run the following commands from the DevAgent repository root.

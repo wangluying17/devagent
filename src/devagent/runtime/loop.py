@@ -1,7 +1,14 @@
 import re
 import unicodedata
 from typing import Protocol
+from copy import deepcopy
+from typing import TYPE_CHECKING
 
+if TYPE_CHECKING:
+    from devagent.runtime.persistence import (
+        PersistenceOptions,
+        PersistentExecution,
+    )
 from devagent.context.engine import (
     ContextEngine,
     ContextInfo,
@@ -119,7 +126,44 @@ class Agent:
 
         self.round_metrics: list[RoundMetrics] = []
 
-    def run(self, task: str) -> str:
+    def run(
+        self,
+        task: str,
+        *,
+        persistence: "PersistenceOptions | None" = None,
+    ) -> str:
+        self.run_id = None
+        self.session_id = None
+
+        if persistence is None:
+            return self._run(task)
+
+        from devagent.runtime.persistence import (
+            PersistentExecution,
+        )
+
+        with PersistentExecution(
+            persistence,
+            self,
+            task,
+        ) as execution:
+            try:
+                return self._run(
+                    task,
+                    execution=execution,
+                )
+
+            finally:
+                if execution.run is not None:
+                    self.run_id = execution.run.run_id
+                    self.session_id = execution.run.session_id
+
+    def _run(
+        self,
+        task: str,
+        *,
+        execution: "PersistentExecution | None" = None,
+    ) -> str:
 
         if not task.strip():
 
@@ -150,22 +194,94 @@ class Agent:
         schemas = self.registry.schemas()
 
         initial_context = None
+        pending_tools = []
 
-        # retrieve and pack initial workspace evidence
-        if self.context_engine is not None:
+        if execution is not None:
+            execution.configure(schemas)
 
-            packed, info = (
-                self.context_engine.prepare(
-                    messages,
-                    schemas if self.max_steps > 1 else [],
-                )
+        if (
+            execution is not None
+            and execution.resuming
+        ):
+            (
+                messages,
+                initial_context,
+                self.round_metrics,
+                pending_tools,
+            ) = execution.resume(schemas)
+
+            self.steps = (
+                execution.run.attempted_model_rounds
             )
 
-            initial_context = packed
+            # reconstruct tool diagnostics from durable history
+            calls = {}
+            number = 0
 
-            self.context_info = info
+            for message in messages[2:]:
 
-        for step in range(self.max_steps):
+                if message["role"] == "assistant":
+                    number += 1
+
+                    calls = {
+                        call["id"]: call
+                        for call in message.get(
+                            "tool_calls",
+                            [],
+                        )
+                    }
+
+                elif message["role"] == "tool":
+                    call = calls[
+                        message["tool_call_id"]
+                    ]
+
+                    name = call["function"]["name"]
+                    arguments = (
+                        call["function"]["arguments"]
+                    )
+
+                    self.tool_history.append(name)
+
+                    self.tool_diagnostics.append(
+                        collect_tool_diagnostic(
+                            number,
+                            name,
+                            arguments,
+                            message["content"],
+                            diagnostic_counts,
+                        )
+                    )
+
+        else:
+            # prepare retrieval evidence only for a new run
+            if self.context_engine is not None:
+                packed, info = (
+                    self.context_engine.prepare(
+                        messages,
+                        schemas if self.max_steps > 1 else [],
+                    )
+                )
+
+                initial_context = packed
+                self.context_info = info
+
+            if execution is not None:
+                execution.start(
+                    messages,
+                    initial_context,
+                )
+
+        # finish previously committed pending calls before a new model round
+        if pending_tools:
+            self._execute_tools(
+                pending_tools,
+                messages,
+                diagnostic_counts,
+                execution,
+            )
+
+        for step in range(self.steps, self.max_steps):
 
             final_round = step + 1 == self.max_steps
             round_schemas = [] if final_round else schemas
@@ -252,12 +368,18 @@ class Agent:
 
 
             self.steps = step + 1
-
+            if execution is not None:
+                execution.before_model(
+                    self.steps,
+                    input_tokens,
+                )
             # invoke the model only after context validation
             response_error = None
             try:
                 response = self.provider.complete(
-                    model_messages,
+                    deepcopy(model_messages)
+                    if execution is not None
+                    else model_messages,
                     tools=None if final_round else round_schemas,
                     tool_choice=None if final_round else "auto",
                 )
@@ -291,6 +413,21 @@ class Agent:
             if response_error is not None:
                 raise response_error
 
+            if execution is not None:
+                content = response.get("content")
+
+                valid_answer = (
+                    not response.get("tool_calls")
+                    and isinstance(content, str)
+                    and bool(content.strip())
+                    and not contains_tool_protocol(content)
+                )
+
+                execution.after_model(
+                    response,
+                    self.round_metrics[-1],
+                    final_answer=valid_answer,
+                )
             # preserve the original model response
             messages.append(response)
 
@@ -300,49 +437,86 @@ class Agent:
             )
 
             if not tool_calls:
-
                 content = response.get("content")
 
                 if (
                     not isinstance(content, str)
                     or not content.strip()
                 ):
+                    if execution is not None:
+                        execution.fail()
 
                     raise EmptyModelResponse()
 
                 if contains_tool_protocol(content):
+                    if execution is not None:
+                        execution.fail()
+
                     raise InvalidFinalResponse()
 
                 return content
 
-            # avoid executing tools without a remaining model round
+            # never execute tools without a remaining model round
             if self.steps >= self.max_steps:
                 break
 
-            for call in tool_calls:
+            self._execute_tools(
+                tool_calls,
+                messages,
+                diagnostic_counts,
+                execution,
+            )
 
-                name = call["function"]["name"]
-
-                arguments = (
-                    call["function"]["arguments"]
-                )
-
-                result = self.registry.execute(
-                    name,
-                    arguments,
-                )
-
-                diagnostic = collect_tool_diagnostic(
-                    self.steps, name, arguments, result, diagnostic_counts
-                )
-                self.tool_diagnostics.append(diagnostic)
-                self.tool_history.append(name)
-
-                # keep complete tool results in raw history
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call["id"],
-                    "content": result,
-                })
+        if execution is not None:
+            execution.fail()
 
         raise MaxStepsExceeded(self.max_steps)
+
+    def _execute_tools(
+        self,
+        tool_calls,
+        messages,
+        diagnostic_counts,
+        execution=None,
+    ):
+        # share tool execution between new and resumed runs
+        for call in tool_calls:
+
+            name = call["function"]["name"]
+
+            arguments = (
+                call["function"]["arguments"]
+            )
+
+            if execution is not None:
+                execution.before_tool(call)
+
+            result = self.registry.execute(
+                name,
+                arguments,
+            )
+
+            message = {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": result,
+            }
+
+            if execution is not None:
+                execution.after_tool(message)
+
+            diagnostic = collect_tool_diagnostic(
+                self.steps,
+                name,
+                arguments,
+                result,
+                diagnostic_counts,
+            )
+
+            self.tool_diagnostics.append(
+                diagnostic
+            )
+
+            self.tool_history.append(name)
+
+            messages.append(message)

@@ -3,7 +3,11 @@ from devagent.context.engine import (
     ContextEngine,
     ContextInfo,
 )
+from uuid import UUID
 
+from devagent.runtime.persistence import (
+    PersistenceOptions,
+)
 from devagent.runtime.metrics import RoundMetrics
 from devagent.runtime.diagnostics import ToolDiagnostic
 from dataclasses import dataclass
@@ -38,6 +42,8 @@ class ExecutionResult:
 
     round_metrics: tuple[RoundMetrics, ...] = ()
     tool_diagnostics: tuple[ToolDiagnostic, ...] = ()
+    run_id: UUID | None = None
+    session_id: UUID | None = None
 
 
 class ExecutionFailure(RuntimeError):
@@ -118,6 +124,7 @@ def run_local_agent(
     max_steps: int,
     system_prompt: str,
     context_engine: ContextEngine | None = None,
+    persistence: PersistenceOptions | None = None,
 ) -> ExecutionResult:
 
     agent = Agent(
@@ -135,13 +142,28 @@ def run_local_agent(
             tool_history=list(agent.tool_history),
             context_info=agent.context_info,
             round_metrics=tuple(agent.round_metrics),
-            tool_diagnostics=tuple(agent.tool_diagnostics),
+            tool_diagnostics=tuple(
+                agent.tool_diagnostics
+            ),
+            run_id=getattr(agent, "run_id", None),
+            session_id=getattr(
+                agent,
+                "session_id",
+                None,
+            ),
         )
 
     try:
-        answer = agent.run(task)
+        answer = agent.run(
+            task,
+            persistence=persistence,
+        )
+
     except Exception as error:
-        raise ExecutionFailure(error, snapshot()) from error
+        raise ExecutionFailure(
+            error,
+            snapshot(),
+        ) from error
 
     return snapshot(answer)
 
@@ -153,9 +175,24 @@ async def run_mcp_agent(
     max_steps: int,
     system_prompt: str,
     context_engine: ContextEngine | None = None,
+    persistence: PersistenceOptions | None = None,
 ) -> ExecutionResult:
 
     workspace = Path(workspace).resolve()
+
+    if persistence is not None:
+        if persistence.tool_mode != "mcp":
+            raise ValueError(
+                "MCP persistence requires MCP tool mode"
+            )
+
+        if (
+            Path(persistence.workspace).resolve()
+            != workspace
+        ):
+            raise ValueError(
+                "MCP workspace mismatch"
+            )
 
     config = MCPServerConfig(
         name="filesystem",
@@ -184,6 +221,7 @@ async def run_mcp_agent(
             },
         )
 
+        # create the SQLite connection inside the execution worker
         return await to_thread.run_sync(
             run_local_agent,
             provider,
@@ -192,4 +230,5 @@ async def run_mcp_agent(
             max_steps,
             system_prompt,
             context_engine,
+            persistence,
         )

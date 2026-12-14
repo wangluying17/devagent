@@ -5,15 +5,28 @@ from devagent.config import Settings
 
 
 class DeepSeekProvider:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        max_retries: int = 1,
+    ):
+        if (
+            type(max_retries) is not int
+            or max_retries < 0
+        ):
+            raise ValueError(
+                "max_retries must be a nonnegative integer"
+            )
 
-    def __init__(self, settings: Settings):
         # initialize the api client
         self.client = OpenAI(
             api_key=settings.api_key,
             base_url=settings.base_url,
             timeout=60.0,
-            max_retries=1
+            max_retries=max_retries,
         )
+
         self.last_usage: TokenUsage | None = None
         self.model = settings.model
 
