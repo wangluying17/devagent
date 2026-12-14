@@ -66,3 +66,13 @@ jobs:
         run: |
           devagent --help
           devagent --list-skills
+      
+      - name: Smoke test persistent CLI
+        run: |
+          devagent state --help
+          devagent state run --help
+          devagent state sessions --help
+          devagent state runs --help
+          devagent state inspect --help
+          devagent state answer --help
+          devagent state resume --help

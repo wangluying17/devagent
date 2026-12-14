@@ -92,13 +92,77 @@ python -m pytest -s -q tests/test_recovery_plan.py -k phase46_recovery_benchmark
 
 Record measured values here after running the benchmark.
 
-| Scenario | Correct inspections | Mean (ms) | P50 (ms) | P95 (ms) | Database bytes |
-|---|---:|---:|---:|---:|---:|
-| Before model | Pending | Pending | Pending | Pending | Pending |
-| Model in flight | Pending | Pending | Pending | Pending | Pending |
-| Tools pending | Pending | Pending | Pending | Pending | Pending |
-| Tool in flight | Pending | Pending | Pending | Pending | Pending |
-| Tool results committed | Pending | Pending | Pending | Pending | Pending |
+## Real API Integration Smoke Test
+
+A persistent coding-analysis task was executed on
+December 14, 2026, using the DeepSeek API.
+
+### Configuration
+
+| Parameter | Value |
+|---|---|
+| Provider | DeepSeek |
+| Model | deepseek-flash |
+| Retrieval | BM25 |
+| Tool mode | MCP |
+| Skill | bug-fixer |
+| Maximum model rounds | 8 |
+
+### Observed results
+
+| Metric | Observed value |
+|---|---:|
+| Final run status | COMPLETED |
+| Persisted run elapsed time | 3.882 seconds |
+| Attempted model rounds | 2 |
+| Completed model rounds | 2 |
+| Remaining model rounds | 6 |
+| Committed tool results | 2 |
+| Final event sequence | 20 |
+| Final run version | 11 |
+| Owner epoch | 1 |
+| Final checkpoint cursor | final_answer |
+| Pending tool calls | 0 |
+
+The final checkpoint matched the current run version.
+
+The committed answer was successfully retrieved through
+the state CLI without issuing a new model request.
+
+The completed run was correctly identified as ineligible
+for ownership takeover.
+
+### Answer quality
+
+The model correctly identified the incorrect subtraction
+operator in the calculator's add function and proposed
+the appropriate replacement.
+
+Two reasoning errors were observed in its explanation:
+
+- It incorrectly claimed that subtraction violates
+  the right-hand zero identity.
+- It incorrectly claimed that subtraction satisfies
+  commutativity.
+
+The model correctly disclosed that it had not modified
+files or executed tests.
+
+### Interpretation
+
+This smoke test demonstrates successful integration of
+the real model API, MCP filesystem tools, BM25 retrieval,
+skill instructions and persistent execution.
+
+The measured elapsed time is derived from the persisted
+run timestamps, not an independent end-to-end CLI latency
+measurement.
+
+This single execution does not establish general task
+success rates, production reliability or recovery latency.
+
+Actual API recovery following an interruption was not
+demonstrated by this particular execution.
 
 ## Safety Guarantees and Limitations
 

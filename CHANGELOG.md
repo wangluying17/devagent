@@ -1,7 +1,59 @@
 # Changelog
 
 All notable changes to DevAgent are documented here.
+## [0.4.0]
 
+### Added
+
+- Persistent execution domain models and state machine.
+- SQLite execution store with transactional persistence.
+- Structured execution event logging.
+- Integrity-checked, versioned execution checkpoints.
+- Model response and tool result recovery.
+- Persistent model-round budget and token usage tracking.
+- Configuration and workspace fingerprint validation.
+- Lease renewal and database-level fencing.
+- Approval-bound ownership takeover.
+- Unified recovery planning and blocker detection.
+- Persistent Agent Loop and Harness integration.
+- Checkpoint-based runtime resumption.
+- Stateful CLI with session and run management.
+- Committed final answer retrieval.
+- Recovery evaluation and persistence documentation.
+
+### Changed
+
+- Agent execution supports optional persistence while
+  retaining the original nonpersistent mode.
+- Execution results expose session and run identifiers.
+- DeepSeek SDK automatic retries can be explicitly disabled.
+- Persistent CLI model requests disable automatic retries.
+
+### Safety
+
+- Unknown external operation outcomes are not
+  automatically replayed.
+- Recovery preserves the original execution budget.
+- Terminal runs cannot be taken over.
+- Stale ownership and approval references are rejected.
+- Sensitive execution persistence requires explicit consent.
+
+### Testing
+
+- SQLite transaction rollback and concurrency tests.
+- Checkpoint integrity and lifecycle validation.
+- Abrupt subprocess termination tests.
+- Concurrent takeover and stale fencing tests.
+- Local and MCP runtime integration tests.
+- Persistent CLI and approved recovery tests.
+
+### Limitations
+
+- Persistent execution is limited to supported read-only tools.
+- Recovery approvals depend on trusted operator attestations.
+- Execution databases are not encrypted.
+- Exactly-once external execution is not guaranteed.
+- Cross-task semantic memory is not automatically injected.
 ## [0.3.0] - Phase 3 (Unreleased)
 
 ### Added

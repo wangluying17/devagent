@@ -258,3 +258,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# persistent execution and local approval files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+takeover-approval*.json
