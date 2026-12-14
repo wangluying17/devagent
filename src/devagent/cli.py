@@ -347,6 +347,20 @@ def main(
     argv: list[str] | None = None,
 ) -> int:
 
+    argv = (
+        sys.argv[1:]
+        if argv is None
+        else argv
+    )
+
+    # route persistent execution commands separately
+    if argv and argv[0] == "state":
+        from devagent.state_cli import (
+            main as state_main,
+        )
+
+        return state_main(argv[1:])
+
     parser = argparse.ArgumentParser(
         prog="devagent",
         description=(
