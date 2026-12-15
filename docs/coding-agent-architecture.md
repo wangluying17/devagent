@@ -219,3 +219,127 @@ The phase includes tests for diff generation, hunk
 application, path restrictions, stale previews,
 confirmation requirements, multi-file modification,
 atomic replacement and rollback failure reporting.
+
+## Docker Sandbox
+
+Phase 5.3 introduces disposable Docker-based execution
+environments for Python coding tasks.
+
+The sandbox is separate from the agent loop and the
+patch engine.
+
+### Execution Lifecycle
+
+```mermaid
+flowchart TD
+    A[Source Workspace] --> B[Bounded Python Snapshot]
+    B --> C[Resolve Local Docker Endpoint]
+    C --> D[Validate Local Image]
+    D --> E[Create Restricted Container]
+    E --> F[Execute Predefined Python Command]
+    F --> G[Bounded Output Capture]
+    G --> H[Inspect Container Exit State]
+    H --> I[Force Container Cleanup]
+    I --> J[Return Structured Result]
+```
+
+### Supported Commands
+
+- Python version inspection
+- Execution of a validated Python source file
+- Standard library unittest discovery
+
+Arbitrary shell commands are not exposed.
+
+### Default Resource Limits
+
+| Resource | Limit |
+|---|---|
+| Image | python:3.11-slim |
+| CPU | 1 core |
+| Memory | 256 MiB |
+| Process count | 64 |
+| Execution timeout | 30 seconds |
+| Captured output | 64 KiB |
+| Temporary filesystem | 64 MiB |
+| Workspace snapshot | 4 MiB |
+| Source files | 200 |
+| Individual source file | 128 KiB |
+
+### Isolation Controls
+
+- Local Unix Docker endpoints only
+- Immutable local image ID selection
+- No automatic image pulling
+- No external container networking
+- Non-root container execution
+- All Linux capabilities dropped
+- No new privileges
+- Read-only container root filesystem
+- Read-only workspace snapshot
+- Bounded temporary filesystem
+- Disabled persistent container logging
+- Isolated Docker CLI configuration
+
+Hidden paths, unsupported file types and symbolic links
+are excluded or rejected during snapshot construction.
+
+Host application credentials are not intentionally
+passed to the container environment.
+
+### Result Semantics
+
+| Status | Meaning |
+|---|---|
+| completed | Container execution ended |
+| timeout | Execution exceeded its time limit |
+| output_limit | Captured output exceeded its limit |
+
+A completed execution may have a nonzero exit code.
+
+Infrastructure failures and unconfirmed container
+cleanup are reported as exceptions.
+
+An interrupted execution does not have an invented
+exit code.
+
+### Reliability and Security Limitations
+
+Docker isolation does not provide a complete security
+boundary against all malicious code or container escapes.
+
+The Docker daemon, local image and application caller
+must be trusted.
+
+Workspace snapshot creation assumes the source directory
+is not subject to hostile concurrent manipulation.
+
+Python source files may themselves contain sensitive
+information. Snapshot filtering is not a secret scanner.
+
+Forced cleanup is attempted in all normal failure paths.
+Abrupt host process termination or daemon failures may
+leave residual containers.
+
+The execution timeout applies to the attached container
+execution command. Environment checks, image inspection,
+container creation and cleanup have separate limits.
+
+The current sandbox does not install dependencies
+automatically or copy arbitrary project configuration.
+
+A zero exit code from unittest discovery does not prove
+that any tests were discovered.
+
+The sandbox is not exposed as an executable model tool
+until the human approval mechanism is implemented.
+
+### Validation
+
+The sandbox is evaluated through mocked Docker control
+tests, real subprocess resource-limit tests, opt-in
+Docker integration tests and a calculator repair smoke
+test.
+
+The calculator smoke test compares failing baseline
+tests with passing tests after a controlled patch.
