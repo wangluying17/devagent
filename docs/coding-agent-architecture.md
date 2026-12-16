@@ -516,3 +516,76 @@ that the tests are sufficient to prove correctness.
 
 Persistent approval records and recovery integration are
 outside the scope of this phase.
+
+## Autonomous repair loop
+
+DevAgent implements a bounded repair workflow that separates
+model reasoning from authorized code execution.
+
+The workflow consists of:
+
+1. Establish a baseline test result.
+2. Request a patch proposal from the model.
+3. Validate the proposed source file and diff.
+4. Request human approval for the patch.
+5. Apply the authorized patch.
+6. Request human approval for regression testing.
+7. Compare the candidate result with the original baseline.
+8. Repeat with updated failure feedback when necessary.
+
+### Model proposal
+
+ModelPatchProposer uses the existing provider interface.
+
+The model receives the task, explicit editable source files,
+attempt limits, and bounded structured test feedback.
+
+No tool schemas are exposed to the proposal model.
+
+Each proposal may modify only one explicitly authorized
+existing Python source file.
+
+### Verification
+
+Repair verification requires:
+
+- A complete failing baseline.
+- A complete passing candidate.
+- An unchanged test case set.
+- The same sandbox image.
+- At least one fixed test.
+- No previously passing tests regressing.
+
+The repair loop checks visible Python source snapshots
+before and after operations. Unexpected source changes
+cause the execution to stop.
+
+### Termination
+
+The repair loop stops when:
+
+- Repair verification succeeds.
+- The baseline already passes.
+- Human approval is denied.
+- No valid patch is proposed.
+- The test set or sandbox image changes.
+- A previously passing test regresses.
+- The repair attempt limit is reached.
+- Execution or authorization fails.
+
+### Limitations
+
+The current implementation is restricted to existing
+Python source files and single-file patches per attempt.
+
+The workspace must remain quiescent during execution.
+Source snapshots are not filesystem locks.
+
+Failed repair attempts can leave authorized modifications
+in the workspace. Automatic rollback is not provided.
+
+Passing tests do not prove general program correctness.
+Test reports may be influenced by repository code.
+
+Repair orchestration is process-local. Persistent recovery,
+approval replay, and CLI integration are separate concerns.

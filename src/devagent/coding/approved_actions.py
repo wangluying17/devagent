@@ -109,12 +109,12 @@ def _read_source(
         return data
 
 
-def source_fingerprint(
+def source_snapshot(
     workspace: Path,
-) -> str:
-    """Fingerprint bounded visible Python sources."""
+) -> dict[str, bytes]:
+    """Read bounded visible Python sources."""
 
-    records = []
+    records: dict[str, bytes] = {}
 
     total_bytes = 0
     total_entries = 0
@@ -196,22 +196,33 @@ def source_fingerprint(
                     workspace
                 ).as_posix()
 
-                records.append(
-                    (
-                        relative,
-                        sha256(data).hexdigest(),
-                    )
-                )
+                records[relative] = data
 
     except OSError:
         raise ApprovalError(
-            "unable to fingerprint workspace"
+            "unable to snapshot workspace"
         ) from None
+
+    return dict(sorted(records.items()))
+
+
+def source_fingerprint(
+    workspace: Path,
+) -> str:
+    """Fingerprint bounded visible Python sources."""
+
+    snapshot = source_snapshot(workspace)
 
     return operation_digest(
         {
             "version": 1,
-            "files": sorted(records),
+            "files": [
+                (
+                    path,
+                    sha256(data).hexdigest(),
+                )
+                for path, data in snapshot.items()
+            ],
         }
     )
 
