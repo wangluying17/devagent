@@ -343,3 +343,110 @@ test.
 
 The calculator smoke test compares failing baseline
 tests with passing tests after a controlled patch.
+
+## Structured Test Execution
+
+Phase 5.4 extends the Docker sandbox with a dedicated
+pytest execution environment and structured test feedback.
+
+### Test Image
+
+The devagent-pytest:0.1.0 image is built from the existing
+Python sandbox image with pinned pytest dependencies.
+
+Dependencies are installed during an explicit image
+build rather than during agent-controlled execution.
+
+The sandbox continues to enforce its existing network,
+filesystem, privilege and resource restrictions.
+
+### Structured Reporting
+
+A dedicated pytest runner uses collection and runtest
+hooks to capture test outcomes.
+
+Each collected case includes:
+
+- Test node ID
+- Outcome
+- Execution phase
+- Exception type
+- Bounded diagnostic detail
+
+Collection errors and skipped collection events are
+reported separately from individual test cases.
+
+Reports are serialized as versioned JSON and transported
+through bounded container output.
+
+The runner supports a maximum of 200 collected cases
+and a maximum serialized report size of 96 KiB.
+
+The host validates report structure, unique test node IDs,
+exit code consistency and allowed outcome transitions.
+
+### Result Classification
+
+A successful process exit alone does not establish
+successful test execution.
+
+Missing reports, malformed reports, duplicate reports,
+inconsistent exit codes and incomplete execution cannot
+produce a successful suite result.
+
+Skipped tests and unexpected passes are distinguished
+from fully passing tests.
+
+Pass rate uses all collected test cases as its denominator.
+When no reliable case results exist, pass rate is unavailable.
+
+### Regression Analysis
+
+Baseline and candidate results are compared by test node ID.
+
+The comparison identifies:
+
+- Fixed tests
+- Newly regressed tests
+- Removed tests
+- Added tests
+- Image identity changes
+- Pass rate changes
+
+A verified repair requires an initially failing baseline,
+a fully passing candidate, at least one fixed case,
+the same test set and the same execution image.
+
+### Agent Feedback
+
+The feedback builder produces bounded JSON containing
+test statistics and selected failure evidence.
+
+A maximum of ten issue records are included, with an
+explicit count of omitted records.
+
+Raw terminal output is not included in model feedback.
+
+### Security and Reliability Limitations
+
+Structured reports are generated inside the container
+and must be treated as untrusted execution evidence.
+
+Arbitrary Python code may manipulate pytest or attempt
+to forge test results.
+
+Structural validation detects malformed or inconsistent
+reports but does not authenticate execution evidence.
+
+Stable test node IDs do not prove unchanged test content.
+The calculator smoke test checks the test file digest
+independently before accepting its repair.
+
+The current implementation supports Python source
+snapshots and preinstalled test dependencies only.
+
+Image dependencies are version-pinned but are not yet
+fully hash-locked.
+
+Human approval, trusted test protection and autonomous
+repair orchestration are implemented in subsequent phases.

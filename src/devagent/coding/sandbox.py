@@ -15,6 +15,7 @@ from uuid import uuid4
 
 
 IMAGE = "python:3.11-slim"
+PYTEST_IMAGE = "devagent-pytest:0.1.0"
 
 MAX_SOURCE_BYTES = 128 * 1024
 MAX_WORKSPACE_BYTES = 4 * 1024 * 1024
@@ -51,6 +52,7 @@ class SandboxCommand(str, Enum):
     VERSION = "version"
     PYTHON_FILE = "python_file"
     UNITTEST = "unittest"
+    PYTEST = "pytest"
 
 
 class SandboxStatus(str, Enum):
@@ -507,7 +509,13 @@ def _python_arguments(
             "test_*.py",
             "-v",
         ]
-
+    if command is SandboxCommand.PYTEST:
+        return [
+            "-I",
+            "-u",
+            "-B",
+            "/opt/devagent/runner.py",
+        ]
     raise SandboxError(
         "unsupported sandbox command"
     )
@@ -656,17 +664,24 @@ class DockerClient:
             message,
         )
 
-    def image_id(self):
-        # inspect the full config to support missing optional fields
+    def image_id(self, image=IMAGE):
+        if image not in (
+            IMAGE,
+            PYTEST_IMAGE,
+        ):
+            raise SandboxError(
+                "unsupported sandbox image"
+            )
+
         value = self.checked(
             [
                 "image",
                 "inspect",
                 "--format",
                 "{{.Id}}\n{{json .Config}}",
-                IMAGE,
+                image,
             ],
-            f"local sandbox image unavailable: {IMAGE}",
+            f"local sandbox image unavailable: {image}",
         )
 
         try:
@@ -682,7 +697,6 @@ class DockerClient:
                     "invalid image config"
                 )
 
-            # docker v29 may omit empty volume metadata
             volumes = config.get("Volumes")
 
         except (ValueError, TypeError):
@@ -866,7 +880,11 @@ class DockerSandbox:
 
             client = DockerClient(directory)
 
-            image = client.image_id()
+            image = client.image_id(
+                PYTEST_IMAGE
+                if command is SandboxCommand.PYTEST
+                else IMAGE
+            )
 
             name = (
                 "devagent-sandbox-"
