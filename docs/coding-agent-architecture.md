@@ -450,3 +450,69 @@ fully hash-locked.
 
 Human approval, trusted test protection and autonomous
 repair orchestration are implemented in subsequent phases.
+
+## Human-in-the-loop approval
+
+DevAgent separates coding permission from operation
+authorization.
+
+CodingPolicy determines whether an operation is permitted
+in a coding mode. ApprovalGate manages explicit human
+authorization for permitted operations.
+
+### Approval lifecycle
+
+An approval begins in the pending state and can be
+approved, denied, or expired.
+
+An approved request can be consumed only once. Authorization
+is consumed before the external operation begins, including
+operations that subsequently fail.
+
+Each approval is bound to:
+
+- Run identity
+- Workspace identity
+- Operation type
+- Operation digest
+- Expiration deadline
+
+Patch authorization includes the exact unified diff and
+Patch Engine preview digest.
+
+Test authorization includes the test command, sandbox
+limits, and a bounded fingerprint of visible Python sources.
+
+### Execution workflow
+
+ApprovedCodingActions connects approval requests to the
+Patch Engine and structured pytest execution.
+
+The model must not have access to the approval issuance
+interface. Approval decisions belong to the trusted human
+interaction layer.
+
+### Auditability
+
+Approval state transitions produce structured audit events
+without storing patch contents or test output.
+
+### Limitations
+
+Approvals are process-local and are not restored after
+process termination.
+
+The monotonic expiration clock is not a portable timestamp.
+
+Approval consumption does not prove that an external
+operation completed successfully.
+
+Source fingerprinting does not provide a filesystem lock.
+A quiescent workspace is required, and concurrent changes
+between fingerprinting and execution remain a limitation.
+
+Test approval does not authenticate test reports or establish
+that the tests are sufficient to prove correctness.
+
+Persistent approval records and recovery integration are
+outside the scope of this phase.
