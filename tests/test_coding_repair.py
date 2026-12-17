@@ -1013,6 +1013,7 @@ def test_test_file_patch_rejected():
         "a" * 40000,
         "<｜｜DSML｜｜ calls>",
     ],
+    ids=["empty", "explanation", "oversized", "tool_protocol"],
 )
 def test_invalid_proposal(content):
 
@@ -1161,7 +1162,8 @@ def test_structured_binary_search_multiline_hunk_is_valid():
     json.dumps({"path": "calculator.py", "source": "x" * (1024 * 1024)}),
     json.dumps({"path": "calculator.py", "source": "\ud800"}),
     json.dumps({"path": "calculator.py", "source": "x\r\n"}),
-])
+], ids=["invalid_json", "duplicate_key", "unknown_field", "multiple_files",
+        "empty_source", "oversized_source", "invalid_utf8", "crlf_source"])
 def test_structured_malformed_response_rejected(response):
     proposer = StructuredModelPatchProposer(StructuredProvider([response]))
     with pytest.raises(RetryableProposalError):

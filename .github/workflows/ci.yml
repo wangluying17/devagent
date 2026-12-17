@@ -54,7 +54,7 @@ jobs:
         run: python -m compileall -q src scripts tests
 
       - name: Run automated tests
-        run: python -m pytest -v
+        run: python -m pytest -vv -o faulthandler_timeout=60 --durations=20
 
       - name: Run MCP client smoke test
         run: python scripts/smoke_mcp_client.py

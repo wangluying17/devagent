@@ -195,7 +195,7 @@ def test_unsafe_paths(path):
             "@@ -0,0 +1 @@\n"
             "+x\n"
         ),
-        "x" * (module.MAX_BYTES + 1) + "\n",
+        pytest.param("x" * (module.MAX_BYTES + 1) + "\n", id="oversized_diff"),
     ],
 )
 def test_invalid_diff(diff):
