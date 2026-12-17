@@ -551,15 +551,37 @@ CLI integration, documentation, and release.
 
 ## 19. Current Implementation Status
 
-This document describes the proposed Phase 6
+Phase 6.1 established the proposed multi-agent
 architecture.
 
-The multi-agent registry, workflow scheduler,
-message bus, shared artifact layer, and workflow
-recovery mechanisms have not yet been implemented.
+Phase 6.2 implements independent agent role models,
+immutable agent specifications, deterministic agent
+registration and lookup, default agent configurations,
+and explicit tool allowlist intersection.
 
-Existing single-agent runtime behavior remains
-unchanged.
+The built-in registry provides four specialized roles:
 
-Implementation details will be validated against
-the current DevAgent interfaces before integration.
+- planner
+- coder
+- reviewer
+- tester
+
+Default agent configurations expose only read-only
+tool candidates.
+
+Agent registration does not instantiate a provider,
+invoke a model, execute tools, or authorize
+workspace modification.
+
+The effective tool allowlist is currently an independent
+policy calculation. Runtime enforcement will be added
+during workflow integration.
+
+Role instructions are not a security boundary.
+
+Actual execution must continue to use the existing
+runtime validation, approval, and sandbox controls.
+
+The task planner, dependency scheduler, message bus,
+shared artifact layer, workflow persistence, and
+multi-agent execution integration remain unimplemented.
