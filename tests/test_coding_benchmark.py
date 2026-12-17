@@ -598,3 +598,56 @@ def test_empty_summary():
         summary["actual_api_total_tokens"]
         is None
     )
+
+@pytest.mark.parametrize("proposal_format", ["diff", "structured"])
+def test_scripted_benchmark_records_proposal_format(task, monkeypatch, proposal_format):
+    monkeypatch.setattr("devagent.coding.approved_actions.run_pytest",
+                        lambda workspace, *, limits: fake_suite(workspace, task))
+    record = evaluate_trial(task, trial=1, mode="scripted", proposal_format=proposal_format,
+                            reviewer=lambda plan: True)
+    assert record.verified and record.proposal_format == proposal_format
+    assert record.mode == "scripted" and record.api_call_attempts == 0
+    assert record.actual_api_total_tokens is None
+    summary = summarize([record])
+    assert summary["proposal_format"] == proposal_format and summary["mode"] == "scripted"
+
+
+def test_benchmark_summary_rejects_mixed_proposal_formats(task):
+    base = evaluate_trial(task, trial=1, mode="scripted", reviewer=lambda plan: False)
+    with pytest.raises(ValueError):
+        summarize([base, replace(base, trial=2, proposal_format="structured")])
+
+
+@pytest.mark.parametrize("usage", [None, ApiUsage(100, 20, 120)])
+def test_live_structured_uses_isolated_model_input_and_usage(task, monkeypatch, usage):
+    import json
+
+    requests = []
+    class FakeBenchmarkProvider:
+        def __init__(self, workspace, ledger):
+            self.ledger = ledger
+
+        def complete(self, messages, *, tools, tool_choice):
+            assert tools is None and tool_choice is None
+            requests.append(messages)
+            self.ledger.observations.append(usage)
+            return {"role": "assistant", "content": json.dumps({
+                "path": "solution.py", "source": task.reference_source,
+            })}
+
+    monkeypatch.setattr("devagent.coding.benchmark.BenchmarkCliProvider", FakeBenchmarkProvider)
+    monkeypatch.setattr("devagent.coding.approved_actions.run_pytest",
+                        lambda workspace, *, limits: fake_suite(workspace, task))
+    record = evaluate_trial(task, trial=1, mode="live", proposal_format="structured",
+                            reviewer=lambda plan: True)
+    assert record.verified and record.mode == "live" and record.proposal_format == "structured"
+    assert len(requests) == 1
+    prompt = json.dumps(requests[0], ensure_ascii=False)
+    assert task.reference_source not in prompt
+    assert task.holdout_tests not in prompt
+    assert record.api_call_attempts == 1
+    assert record.api_usage_complete == (1 if usage else 0)
+    assert record.actual_api_total_tokens == (120 if usage else None)
+    summary = summarize([record])
+    assert summary["proposal_format"] == "structured" and summary["mode"] == "live"
+    assert summary["actual_api_total_tokens"] == (120 if usage else None)

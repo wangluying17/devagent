@@ -1,5 +1,7 @@
 """Reproducible benchmark for bounded coding agent repair."""
+import os
 
+from devagent.coding.patch import PatchError
 from collections import Counter
 from dataclasses import dataclass, field
 from difflib import unified_diff
@@ -11,6 +13,7 @@ from time import monotonic
 from uuid import uuid4
 
 import ast
+import json
 import re
 import shutil
 import subprocess
@@ -25,6 +28,7 @@ from devagent.coding.approved_actions import (
 from devagent.coding.models import CodingMode
 from devagent.coding.proposer import (
     ModelPatchProposer,
+    StructuredModelPatchProposer,
 )
 from devagent.coding.repair import (
     RepairLoop,
@@ -504,6 +508,39 @@ class UsageLedger:
 
         return self.known_total
 
+class BenchmarkActions(ApprovedCodingActions):
+    """Provide opt-in diagnostics for synthetic benchmark patches."""
+
+    def prepare_patch(self, diff):
+
+        try:
+
+            return super().prepare_patch(diff)
+
+        except PatchError as error:
+
+            if (
+                os.environ.get(
+                    "DEVAGENT_BENCHMARK_DEBUG"
+                )
+                == "1"
+            ):
+
+                print(
+                    "\n=== Patch Validation Debug ==="
+                )
+
+                print(
+                    "Error:",
+                    repr(str(error)[:500]),
+                )
+
+                print(
+                    "Proposed diff:",
+                    repr(diff[:32768]),
+                )
+
+            raise
 
 class ReferenceProposer:
     """Offline reference solution adapter."""
@@ -535,6 +572,21 @@ class ReferenceProposer:
                 tofile="b/solution.py",
             )
         )
+
+
+class ReferenceSourceProvider:
+    """Supply synthetic reference source without calling an external model."""
+
+    def __init__(self, task: BenchmarkTask):
+        self.task = task
+
+    def complete(self, messages, tools=None, tool_choice=None):
+        if tools is not None or tool_choice is not None:
+            raise RuntimeError("tools are not permitted")
+        return {
+            "role": "assistant",
+            "content": json.dumps({"path": "solution.py", "source": self.task.reference_source}),
+        }
 
 
 class BenchmarkCliProvider:
@@ -663,6 +715,7 @@ class TrialRecord:
     holdout_cases: int | None
 
     diagnostic: str
+    proposal_format: str = "diff"
 
 
 def expected_nodeids(
@@ -709,6 +762,7 @@ def evaluate_trial(
     mode: str,
     reviewer,
     max_attempts: int = 3,
+    proposal_format: str = "diff",
 ) -> TrialRecord:
 
     if mode not in (
@@ -718,6 +772,9 @@ def evaluate_trial(
         raise ValueError(
             "invalid benchmark mode"
         )
+
+    if proposal_format not in ("diff", "structured"):
+        raise ValueError("invalid proposal format")
 
     started = monotonic()
 
@@ -756,6 +813,7 @@ def evaluate_trial(
             task_id=task.task_id,
             trial=trial,
             mode=mode,
+            proposal_format=proposal_format,
             status=status,
 
             repair_status=(
@@ -874,19 +932,25 @@ def evaluate_trial(
                 uuid4(),
             )
 
-            actions = ApprovedCodingActions(
+            actions = BenchmarkActions(
                 gate
             )
 
             if mode == "scripted":
 
-                proposer = ReferenceProposer(
-                    task
+                proposer = (
+                    ReferenceProposer(task)
+                    if proposal_format == "diff"
+                    else StructuredModelPatchProposer(ReferenceSourceProvider(task))
                 )
 
             else:
 
-                proposer = ModelPatchProposer(
+                proposer_type = (
+                    ModelPatchProposer if proposal_format == "diff"
+                    else StructuredModelPatchProposer
+                )
+                proposer = proposer_type(
                     BenchmarkCliProvider(
                         public_root,
                         ledger,
@@ -1084,6 +1148,11 @@ def summarize(
     records: list[TrialRecord],
 ) -> dict:
 
+    modes = {record.mode for record in records}
+    formats = {record.proposal_format for record in records}
+    if len(modes) > 1 or len(formats) > 1:
+        raise ValueError("cannot combine benchmark modes or proposal formats")
+
     total = len(records)
 
     verified = sum(
@@ -1132,6 +1201,8 @@ def summarize(
     )
 
     return {
+        "mode": next(iter(modes), None),
+        "proposal_format": next(iter(formats), None),
         "total_runs": total,
 
         "verified_runs": verified,

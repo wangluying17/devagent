@@ -137,6 +137,12 @@ def main():
     )
 
     parser.add_argument(
+        "--proposal-format",
+        choices=["diff", "structured"],
+        default="diff",
+    )
+
+    parser.add_argument(
         "--trials",
         type=int,
         choices=range(1, 6),
@@ -175,6 +181,8 @@ def main():
         "Mode:",
         arguments.mode,
     )
+
+    print("Proposal format:", arguments.proposal_format)
 
     print(
         "Tasks:",
@@ -265,6 +273,7 @@ def main():
                     task,
                     trial=trial,
                     mode=arguments.mode,
+                    proposal_format=arguments.proposal_format,
                     reviewer=reviewer,
                     max_attempts=(
                         arguments.max_attempts
@@ -322,6 +331,7 @@ def main():
     summary.update(
         {
             "mode": arguments.mode,
+            "proposal_format": arguments.proposal_format,
 
             "planned_runs": planned_runs,
 

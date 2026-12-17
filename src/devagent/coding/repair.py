@@ -18,6 +18,7 @@ from devagent.coding.models import CodingMode
 from devagent.coding.proposer import (
     PatchProposer,
     ProposalError,
+    RetryableProposalError,
     ProposalRequest,
     parse_patch_proposal,
     validate_editable_path,
@@ -244,6 +245,7 @@ class RepairLoop:
         attempt,
         snapshot,
         latest,
+        previous_proposal_error: str | None = None,
     ):
 
         try:
@@ -273,6 +275,7 @@ class RepairLoop:
             feedback=build_test_feedback(
                 latest
             ),
+            previous_proposal_error=previous_proposal_error,
         )
 
     def run(
@@ -306,6 +309,7 @@ class RepairLoop:
         model_attempts = 0
         applied_patches = 0
         write_attempted = False
+        previous_proposal_error = None
 
         def finish(status, reason):
 
@@ -390,10 +394,23 @@ class RepairLoop:
                         attempt,
                         expected,
                         latest,
+                        previous_proposal_error,
                     )
 
                     proposal = self.proposer.propose(
                         request
+                    )
+
+                except RetryableProposalError as error:
+
+                    previous_proposal_error = str(error)
+
+                    if attempt < self.max_attempts:
+                        continue
+
+                    return finish(
+                        RepairStatus.INVALID_PATCH,
+                        previous_proposal_error,
                     )
 
                 except ProposalError:
@@ -417,12 +434,26 @@ class RepairLoop:
                         self.editable_files,
                     )
 
+                except RetryableProposalError as error:
+
+                    previous_proposal_error = str(error)
+
+                    if attempt < self.max_attempts:
+                        continue
+
+                    return finish(
+                        RepairStatus.INVALID_PATCH,
+                        previous_proposal_error,
+                    )
+
                 except ProposalError as error:
 
                     return finish(
                         RepairStatus.INVALID_PATCH,
                         str(error),
                     )
+
+                previous_proposal_error = None
 
                 if parsed is None:
 

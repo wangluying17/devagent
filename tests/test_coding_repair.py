@@ -1,5 +1,6 @@
 from dataclasses import replace
 from difflib import unified_diff
+import json
 from uuid import uuid4
 
 import pytest
@@ -15,7 +16,9 @@ from devagent.coding.approved_actions import (
 from devagent.coding.models import CodingMode
 from devagent.coding.proposer import (
     ModelPatchProposer,
+    StructuredModelPatchProposer,
     ProposalError,
+    RetryableProposalError,
     ProposalRequest,
     parse_patch_proposal,
     validate_editable_path,
@@ -791,6 +794,176 @@ def test_unauthorized_patch():
         )
 
 
+def invalid_count_diff(path="calculator.py"):
+    diff = make_diff(ORIGINAL, REPAIRED, path=path)
+    return diff.replace("@@ -1,2 +1,2 @@", "@@ -1,3 +1,2 @@")
+
+
+def invalid_real_counts_diff():
+    context = "".join(f" context_{number}\n" for number in range(14))
+    return (
+        "--- a/calculator.py\n+++ b/calculator.py\n"
+        "@@ -2,11 +2,13 @@\n"
+        f"{context}-old\n+new\n+extra_one\n+extra_two\n"
+    )
+
+
+class RawProposer:
+    def __init__(self, proposals, workspace):
+        self.proposals = iter(proposals)
+        self.workspace = workspace
+        self.requests = []
+        self.observed_sources = []
+
+    def propose(self, request):
+        self.requests.append(request)
+        self.observed_sources.append((self.workspace / "calculator.py").read_text())
+        return next(self.proposals)
+
+
+def test_invalid_hunk_counts():
+    diff = invalid_real_counts_diff()
+    with pytest.raises(RetryableProposalError, match="hunk line count mismatch") as error:
+        parse_patch_proposal(diff, ("calculator.py",))
+    assert "declared old=11, new=13" in str(error.value)
+    assert "actual old=15, new=17" in str(error.value)
+
+
+@pytest.mark.parametrize("body", [
+    "@@bad\n-old\n+new\n",
+    "@@ -0,2 +1,2 @@\n keep\n-old\n+new\n",
+    "@@ -1 +1 @@\n-old\n+new\n@@bad\n-old2\n+new2\n",
+])
+def test_bad_hunk_header_retryable_after_authorization(body):
+    diff = "--- a/calculator.py\n+++ b/calculator.py\n" + body
+    with pytest.raises(RetryableProposalError):
+        parse_patch_proposal(diff, ("calculator.py",))
+
+    unauthorized = "--- a/other.py\n+++ b/other.py\n" + body
+    with pytest.raises(ProposalError) as error:
+        parse_patch_proposal(unauthorized, ("calculator.py",))
+    assert not isinstance(error.value, RetryableProposalError)
+
+
+def test_hunk_omitted_counts_and_multiple_hunks():
+    diff = (
+        "--- a/calculator.py\n+++ b/calculator.py\n"
+        "@@ -1 +1 @@\n-old\n+new\n"
+        "@@ -4,2 +4,3 @@\n keep\n-old2\n+new2\n+extra\n"
+    )
+    path, parsed = parse_patch_proposal(diff, ("calculator.py",))
+    assert path == "calculator.py"
+    assert parsed == diff
+
+
+def test_invalid_hunk_then_valid_patch(actions, workspace, execution):
+    proposer = RawProposer([invalid_real_counts_diff(), make_diff(ORIGINAL, REPAIRED)], workspace)
+    approvals = []
+
+    def reviewer(plan):
+        approvals.append(plan.request.action.value)
+        return True
+
+    result = create_loop(actions, proposer, reviewer, max_attempts=2).run("Fix calculator")
+
+    assert result.status is RepairStatus.VERIFIED
+    assert result.model_attempts == 2
+    assert result.applied_patches == 1
+    assert proposer.observed_sources == [ORIGINAL, ORIGINAL]
+    assert proposer.requests[0].previous_proposal_error is None
+    assert "hunk line count mismatch" in proposer.requests[1].previous_proposal_error
+    assert "declared old=11, new=13" in proposer.requests[1].previous_proposal_error
+    assert "actual old=15, new=17" in proposer.requests[1].previous_proposal_error
+    assert proposer.requests[1].feedback == proposer.requests[0].feedback
+    assert execution == [ORIGINAL, REPAIRED]
+    assert approvals == ["run_tests", "apply_patch", "run_tests"]
+    assert (workspace / "calculator.py").read_text() == REPAIRED
+    assert (workspace / "test_calculator.py").read_text() == TEST_SOURCE
+
+
+def test_invalid_hunk_retry_limit(actions, workspace, execution, monkeypatch):
+    proposer = RawProposer([invalid_count_diff(), invalid_count_diff()], workspace)
+    approvals = []
+
+    def reject_patch_action(*args, **kwargs):
+        pytest.fail("invalid hunks must not reach patch preview or application")
+
+    monkeypatch.setattr(actions, "prepare_patch", reject_patch_action)
+    monkeypatch.setattr(actions, "apply_patch", reject_patch_action)
+
+    def reviewer(plan):
+        approvals.append(plan.request.action.value)
+        return True
+
+    result = create_loop(actions, proposer, reviewer, max_attempts=2).run("Fix calculator")
+
+    assert result.status is RepairStatus.INVALID_PATCH
+    assert "hunk line count mismatch" in result.reason
+    assert result.model_attempts == 2
+    assert result.applied_patches == 0
+    assert not result.write_attempted
+    assert proposer.observed_sources == [ORIGINAL, ORIGINAL]
+    assert proposer.requests[0].previous_proposal_error is None
+    assert "hunk line count mismatch" in proposer.requests[1].previous_proposal_error
+    assert execution == [ORIGINAL]
+    assert approvals == ["run_tests"]
+    assert (workspace / "calculator.py").read_text() == ORIGINAL
+
+
+def test_retry_feedback_clears_after_valid_patch(actions, workspace, execution):
+    proposer = RawProposer([
+        invalid_count_diff(),
+        make_diff(ORIGINAL, INTERMEDIATE),
+        make_diff(INTERMEDIATE, REPAIRED),
+    ], workspace)
+    result = create_loop(actions, proposer, max_attempts=3).run("Fix calculator")
+
+    assert result.status is RepairStatus.VERIFIED
+    assert result.model_attempts == 3
+    assert result.applied_patches == 2
+    assert proposer.requests[0].previous_proposal_error is None
+    assert "hunk line count mismatch" in proposer.requests[1].previous_proposal_error
+    assert proposer.requests[2].previous_proposal_error is None
+    assert execution == [ORIGINAL, INTERMEDIATE, REPAIRED]
+
+
+def test_model_proposer_sends_previous_hunk_error():
+    class FakeProvider:
+        def complete(self, messages, *, tools, tool_choice):
+            assert tools is None and tool_choice is None
+            payload = json.loads(messages[1]["content"])
+            assert payload["previous_proposal_error"] == "hunk line count mismatch"
+            return {"role": "assistant", "content": "NO_PATCH"}
+
+    request = ProposalRequest(
+        task="Fix addition", attempt=2, max_attempts=3,
+        sources=(("calculator.py", ORIGINAL),), feedback={},
+        previous_proposal_error="hunk line count mismatch",
+    )
+    assert ModelPatchProposer(FakeProvider()).propose(request) == "NO_PATCH"
+
+
+def test_unauthorized_patch_not_retried(actions, workspace, execution):
+    proposer = RawProposer([invalid_count_diff("other.py"), make_diff(ORIGINAL, REPAIRED)], workspace)
+    approvals = []
+
+    def reviewer(plan):
+        approvals.append(plan.request.action.value)
+        return True
+
+    result = create_loop(actions, proposer, reviewer, max_attempts=2).run("Fix calculator")
+
+    assert result.status is RepairStatus.INVALID_PATCH
+    assert "unauthorized" in result.reason
+    assert result.model_attempts == 1
+    assert result.applied_patches == 0
+    assert not result.write_attempted
+    assert len(proposer.requests) == 1
+    assert execution == [ORIGINAL]
+    assert approvals == ["run_tests"]
+    assert (workspace / "calculator.py").read_text() == ORIGINAL
+
+
 def test_multi_file_patch():
 
     diff = (
@@ -935,3 +1108,138 @@ def test_model_tool_call_rejected():
     with pytest.raises(ProposalError):
 
         proposer.propose(request)
+
+
+class StructuredProvider:
+    def __init__(self, responses):
+        self.responses = iter(responses)
+        self.requests = []
+
+    def complete(self, messages, *, tools, tool_choice):
+        assert tools is None and tool_choice is None
+        self.requests.append(json.loads(messages[1]["content"]))
+        return {"role": "assistant", "content": next(self.responses)}
+
+
+def structured_request(source=ORIGINAL, path="calculator.py"):
+    return ProposalRequest(task="Fix the bug", attempt=1, max_attempts=3,
+                           sources=((path, source),), feedback={})
+
+
+def structured_response(source, path="calculator.py"):
+    return json.dumps({"path": path, "source": source})
+
+
+def test_structured_generates_valid_diff_without_writing():
+    from devagent.coding.patch import parse_diff
+
+    provider = StructuredProvider([structured_response(REPAIRED)])
+    diff = StructuredModelPatchProposer(provider).propose(structured_request())
+    assert parse_patch_proposal(diff, ("calculator.py",))[0] == "calculator.py"
+    assert len(parse_diff(diff)) == 1
+    assert "-    return a - b" in diff and "+    return a + b" in diff
+    assert provider.requests[0]["sources"]["calculator.py"] == ORIGINAL
+
+
+def test_structured_binary_search_multiline_hunk_is_valid():
+    from devagent.coding.patch import parse_diff
+    from devagent.coding.benchmark import BENCHMARK_TASKS
+
+    task = next(item for item in BENCHMARK_TASKS if item.task_id == "binary_search")
+    provider = StructuredProvider([structured_response(task.reference_source, "solution.py")])
+    diff = StructuredModelPatchProposer(provider).propose(structured_request(task.buggy_source, "solution.py"))
+    patch = parse_diff(diff)
+    assert len(patch) == 1 and patch[0].hunks
+    assert parse_patch_proposal(diff, ("solution.py",))[1] == diff
+
+
+@pytest.mark.parametrize("response", [
+    "{invalid", '{"path":"calculator.py","path":"calculator.py","source":"x\\n"}',
+    '{"path":"calculator.py","source":"x\\n","other":1}',
+    '[{"path":"calculator.py","source":"x\\n"},{"path":"other.py","source":"x\\n"}]',
+    json.dumps({"path": "calculator.py", "source": ""}),
+    json.dumps({"path": "calculator.py", "source": "x" * (1024 * 1024)}),
+    json.dumps({"path": "calculator.py", "source": "\ud800"}),
+    json.dumps({"path": "calculator.py", "source": "x\r\n"}),
+])
+def test_structured_malformed_response_rejected(response):
+    proposer = StructuredModelPatchProposer(StructuredProvider([response]))
+    with pytest.raises(RetryableProposalError):
+        proposer.propose(structured_request())
+
+
+@pytest.mark.parametrize("path", ["other.py", "test_calculator.py", "../calculator.py", ".hidden.py"])
+def test_structured_unauthorized_path_stops_immediately(path):
+    proposer = StructuredModelPatchProposer(StructuredProvider([structured_response(REPAIRED, path)]))
+    with pytest.raises(ProposalError) as error:
+        proposer.propose(structured_request())
+    assert not isinstance(error.value, RetryableProposalError)
+
+
+def test_structured_no_patch_and_unchanged_source():
+    for response in ("NO_PATCH", structured_response(ORIGINAL)):
+        proposer = StructuredModelPatchProposer(StructuredProvider([response]))
+        assert proposer.propose(structured_request()) == "NO_PATCH"
+
+
+def test_structured_bad_json_retry_then_approved_patch(actions, workspace, execution):
+    provider = StructuredProvider(["{invalid", structured_response(REPAIRED)])
+    approvals = []
+    def reviewer(plan):
+        approvals.append(plan.request.action.value)
+        return True
+    result = create_loop(actions, StructuredModelPatchProposer(provider), reviewer, max_attempts=2).run("Fix calculator")
+    assert result.status is RepairStatus.VERIFIED
+    assert result.model_attempts == 2 and result.applied_patches == 1
+    assert provider.requests[1]["previous_proposal_error"]
+    assert execution == [ORIGINAL, REPAIRED]
+    assert approvals == ["run_tests", "apply_patch", "run_tests"]
+    assert (workspace / "calculator.py").read_text() == REPAIRED
+
+
+def test_structured_retry_is_bounded_and_never_approves_patch(actions, workspace, execution):
+    provider = StructuredProvider(["{invalid", "{invalid"])
+    approvals = []
+    def reviewer(plan):
+        approvals.append(plan.request.action.value)
+        return True
+    result = create_loop(actions, StructuredModelPatchProposer(provider), reviewer, max_attempts=2).run("Fix calculator")
+    assert result.status is RepairStatus.INVALID_PATCH and result.model_attempts == 2
+    assert result.applied_patches == 0 and not result.write_attempted
+    assert approvals == ["run_tests"] and execution == [ORIGINAL]
+    assert (workspace / "calculator.py").read_text() == ORIGINAL
+
+
+def test_structured_unchanged_does_not_request_patch_approval(actions, workspace, execution):
+    provider = StructuredProvider([structured_response(ORIGINAL)])
+    approvals = []
+    def reviewer(plan):
+        approvals.append(plan.request.action.value)
+        return True
+    result = create_loop(actions, StructuredModelPatchProposer(provider), reviewer).run("Fix calculator")
+    assert result.status is RepairStatus.NO_PATCH
+    assert not result.write_attempted and result.applied_patches == 0
+    assert approvals == ["run_tests"] and execution == [ORIGINAL]
+    assert (workspace / "calculator.py").read_text() == ORIGINAL
+
+
+def test_structured_tool_call_is_not_retryable():
+    class ToolProvider:
+        def complete(self, messages, *, tools, tool_choice):
+            return {"role": "assistant", "content": None, "tool_calls": [{"id": "call"}]}
+    with pytest.raises(ProposalError) as error:
+        StructuredModelPatchProposer(ToolProvider()).propose(structured_request())
+    assert not isinstance(error.value, RetryableProposalError)
+
+
+def test_structured_unauthorized_proposal_is_not_retried(actions, workspace, execution):
+    provider = StructuredProvider([structured_response(REPAIRED, "other.py"), structured_response(REPAIRED)])
+    approvals = []
+    def reviewer(plan):
+        approvals.append(plan.request.action.value)
+        return True
+    result = create_loop(actions, StructuredModelPatchProposer(provider), reviewer, max_attempts=2).run("Fix calculator")
+    assert result.status is RepairStatus.INVALID_PATCH and result.model_attempts == 1
+    assert len(provider.requests) == 1 and not result.write_attempted
+    assert result.applied_patches == 0 and approvals == ["run_tests"]
+    assert execution == [ORIGINAL] and (workspace / "calculator.py").read_text() == ORIGINAL
