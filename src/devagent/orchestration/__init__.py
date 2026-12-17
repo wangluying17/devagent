@@ -15,6 +15,23 @@ from devagent.orchestration.registry import (
     create_default_registry,
 )
 
+from devagent.orchestration.tasks import (
+    TaskSpec,
+    WorkflowPlan,
+)
+
+from devagent.orchestration.graph import (
+    GraphError,
+    TaskGraph,
+)
+
+from devagent.orchestration.planner import (
+    PlanError,
+    validate_plan,
+    parse_plan,
+    build_coding_plan,
+)
+
 
 __all__ = [
     "AgentRole",
@@ -25,4 +42,12 @@ __all__ = [
     "AgentNotFoundError",
     "DuplicateAgentError",
     "create_default_registry",
+    "TaskSpec",
+    "WorkflowPlan",
+    "GraphError",
+    "TaskGraph",
+    "PlanError",
+    "validate_plan",
+    "parse_plan",
+    "build_coding_plan",
 ]

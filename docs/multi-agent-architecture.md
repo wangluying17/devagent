@@ -582,6 +582,24 @@ Role instructions are not a security boundary.
 Actual execution must continue to use the existing
 runtime validation, approval, and sandbox controls.
 
-The task planner, dependency scheduler, message bus,
+Phase 6.3 implements immutable workflow task models,
+bounded structured plan parsing, agent assignment
+validation, dependency graph validation, deterministic
+topological sorting, and ready-task calculation.
+
+The offline coding preparation template provides
+planning, proposal, review, and test-planning tasks.
+
+Model-generated task plans are treated as untrusted
+data and must pass validation before scheduling.
+
+The original workflow goal is supplied by the caller
+rather than accepted from the model proposal.
+
+Graph readiness only represents satisfied dependencies.
+It does not authorize task execution.
+
+The workflow scheduler, runtime task state machine,
+model-driven planning invocation, message bus,
 shared artifact layer, workflow persistence, and
 multi-agent execution integration remain unimplemented.
