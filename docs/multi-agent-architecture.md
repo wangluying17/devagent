@@ -1,0 +1,565 @@
+# Multi-Agent and Workflow Architecture
+
+## 1. Overview
+
+DevAgent currently provides a single-agent runtime with
+tool execution, context management, persistent execution
+state, checkpointing, controlled code modification,
+sandboxed testing, and human-in-the-loop approval.
+
+Phase 6 extends this foundation with multi-agent
+collaboration and workflow orchestration.
+
+The goal is to coordinate specialized agents while
+preserving the safety guarantees and execution controls
+of the existing runtime.
+
+Existing single-agent execution remains supported.
+
+## 2. Design Goals
+
+- support specialized agent roles
+- separate task planning from task execution
+- represent task dependencies as a directed acyclic graph
+- support structured inter-agent communication
+- maintain isolated agent execution contexts
+- share explicitly selected task artifacts
+- enforce workflow-level execution budgets
+- provide deterministic scheduling where possible
+- preserve human approval requirements
+- support persistent workflow inspection
+- evaluate multi-agent performance against a single-agent baseline
+
+## 3. Non-Goals
+
+Phase 6 does not attempt to provide:
+
+- unrestricted autonomous shell execution
+- unlimited recursive agent creation
+- arbitrary agent-to-agent tool delegation
+- automatic approval of privileged operations
+- distributed agent execution across machines
+- concurrent writes to the same workspace
+- exactly-once guarantees for external operations
+
+These capabilities require additional safety,
+coordination, and operational guarantees.
+
+## 4. High-Level Architecture
+
+The proposed architecture consists of:
+
+    User Task
+        |
+        v
+    Workflow Orchestrator
+        |
+        +-- Agent Registry
+        +-- Task Planner
+        +-- DAG Scheduler
+        +-- Workflow Budget
+        +-- Message Bus
+        +-- Artifact Store
+        +-- Workflow State
+        |
+        v
+    Agent Runtime
+        |
+        +-- Context Engine
+        +-- Provider
+        +-- MCP / Tools
+        +-- Skills
+        +-- Execution Store
+        +-- Approval System
+        +-- Docker Sandbox
+
+The orchestrator coordinates agents but does not
+replace the existing agent runtime.
+
+Each agent invocation has an explicit role,
+task input, tool policy, execution budget,
+and structured result.
+
+## 5. Agent Roles
+
+### 5.1 Planner
+
+Responsibilities:
+
+- understand the original user request
+- identify required subtasks
+- define task dependencies
+- specify acceptance criteria
+- generate a structured execution plan
+
+The planner cannot directly apply code changes
+or authorize privileged operations.
+
+### 5.2 Coder
+
+Responsibilities:
+
+- inspect relevant source files
+- analyze implementation requirements
+- generate structured source proposals
+- produce candidate patches
+
+A code proposal is untrusted data until it
+passes validation.
+
+Workspace modification must use the existing
+approved patch execution path.
+
+### 5.3 Reviewer
+
+Responsibilities:
+
+- inspect candidate changes
+- identify correctness and security issues
+- evaluate acceptance criteria
+- provide structured review feedback
+
+A reviewer cannot grant human approval.
+
+### 5.4 Tester
+
+Responsibilities:
+
+- identify relevant test cases
+- request controlled test execution
+- analyze structured test reports
+- report regression results
+
+Execution must use approved sandbox operations.
+
+Independent holdout tests remain unavailable
+to the proposal-generating agent during evaluation.
+
+## 6. Agent Registry
+
+The agent registry maintains explicitly
+registered agent specifications.
+
+An agent specification includes:
+
+- agent identifier
+- role
+- description
+- instructions
+- allowed tools
+- maximum model rounds
+- context budget
+- supported task types
+
+Duplicate agent identifiers are rejected.
+
+Agents cannot dynamically grant themselves
+additional tools or permissions.
+
+The effective tool policy is the intersection of
+the workflow policy, role policy, and runtime policy.
+
+## 7. Workflow Task Model
+
+Each workflow task contains:
+
+- task identifier
+- assigned agent role
+- task description
+- dependencies
+- acceptance criteria
+- execution status
+- attempt count
+- maximum attempts
+- input artifact references
+- output artifact references
+- execution run reference
+
+Task identifiers must be unique within a workflow.
+
+All dependencies must reference existing tasks.
+
+Self-dependencies and cyclic dependencies
+must be rejected before execution.
+
+## 8. Task Lifecycle
+
+Proposed task states:
+
+    PENDING
+        |
+        v
+      READY
+        |
+        v
+      RUNNING
+        |
+        +--> COMPLETED
+        +--> FAILED
+        +--> WAITING_APPROVAL
+        +--> INTERRUPTED
+
+    WAITING_APPROVAL
+        |
+        +--> RUNNING
+        +--> CANCELLED
+        +--> FAILED
+        +--> INTERRUPTED
+
+    PENDING / READY
+        |
+        +--> BLOCKED
+        +--> CANCELLED
+
+A task becomes READY only after its dependencies
+have completed successfully.
+
+A failed dependency prevents dependent tasks
+from becoming READY.
+
+COMPLETED, FAILED, BLOCKED, and CANCELLED
+are terminal task states.
+
+An interrupted task cannot resume automatically
+without recovery validation.
+
+Retries must be explicitly classified and bounded.
+A retry creates a new execution attempt without
+overwriting the previous attempt history.
+
+Uncertain external operations must not be
+blindly retried.
+
+## 9. Workflow Engine
+
+The workflow engine operates on a directed
+acyclic graph of tasks.
+
+Initial scheduling is sequential and deterministic.
+
+Execution algorithm:
+
+1. validate workflow structure
+2. identify tasks with satisfied dependencies
+3. select a ready task deterministically
+4. reserve execution budget
+5. resolve the assigned agent
+6. construct the task-specific context
+7. execute the agent through the existing runtime
+8. validate and persist the result
+9. update task status
+10. evaluate newly available tasks
+11. stop when the workflow reaches a terminal state
+
+The engine must detect workflows that cannot
+make further progress.
+
+Waiting for approval or reconciliation is a
+non-terminal suspension, not a successful result.
+
+Independent branches may continue according
+to an explicit failure policy.
+
+## 10. Agent Communication
+
+Agents exchange structured messages rather than
+sharing unrestricted conversation histories.
+
+A message includes:
+
+- message identifier
+- workflow identifier
+- sender agent identifier
+- recipient agent identifier
+- task identifier
+- message type
+- creation timestamp
+- artifact references
+- validated payload
+
+Initial message types:
+
+- TASK_ASSIGNMENT
+- TASK_RESULT
+- REVIEW_FEEDBACK
+- EXECUTION_FAILURE
+- ARTIFACT_AVAILABLE
+
+Messages are treated as untrusted data.
+
+Receiving a message cannot change the recipient's
+system instructions, authorization, or tool policy.
+
+Message processing must be bounded.
+
+Recursive delegation is not supported initially.
+
+## 11. Shared Memory and Artifacts
+
+Each agent maintains an isolated execution context.
+
+Shared information is passed through explicitly
+selected artifacts.
+
+Artifact types may include:
+
+- task plans
+- source references
+- candidate patches
+- review reports
+- public test reports
+- task summaries
+
+An artifact includes provenance and an identifier
+for the producing execution attempt.
+
+Workspace and source fingerprints are recorded
+when required for integrity validation.
+
+Shared artifacts must not overwrite the original
+user request or system-level instructions.
+
+Cross-task memory is opt-in and subject to
+privacy, relevance, and context budget controls.
+
+Secrets and authentication materials must not
+be persisted or intentionally propagated.
+
+## 12. Global Execution Budgets
+
+Multi-agent execution introduces additional
+resource consumption.
+
+The workflow must enforce global limits for:
+
+- number of tasks
+- total model rounds
+- total execution attempts
+- tool calls
+- estimated input tokens
+- elapsed execution time
+- concurrent tasks
+
+Agent-level context budgets remain independent
+of workflow-level cumulative usage limits.
+
+Budget reservations must be made before dispatch.
+
+Parallel workers must not independently spend
+the same remaining budget.
+
+Actual provider token usage must be distinguished
+from estimated token usage.
+
+Missing provider usage remains unknown.
+
+Strict monetary cost guarantees are not provided
+unless the provider offers enforceable limits.
+
+## 13. Persistence and Recovery
+
+Workflow persistence should build on the existing
+execution state infrastructure where appropriate.
+
+Workflow-level records may include:
+
+- workflow identity
+- validated task graph
+- task status
+- agent execution references
+- artifact references
+- budget consumption
+- pending approvals
+- execution events
+
+Workflow state is separate from individual
+agent run state.
+
+An agent run being recoverable does not imply
+that the entire workflow is safe to resume.
+
+Resume requires validation of dependencies,
+ownership, workspace identity, configuration,
+artifacts, and unresolved external operations.
+
+No operation may be automatically repeated
+when its outcome is uncertain.
+
+The exact database schema and migration strategy
+will be determined before persistence integration.
+
+## 14. Multi-Agent Coding Workflow
+
+The initial coding workflow is:
+
+    PLAN
+        |
+        v
+    PROPOSE
+        |
+        v
+    REVIEW
+        |
+        v
+    REQUEST PATCH APPROVAL
+        |
+        v
+    APPLY APPROVED PATCH
+        |
+        v
+    REQUEST TEST APPROVAL
+        |
+        v
+    RUN REGRESSION TESTS
+        |
+        v
+    FINAL RESULT
+
+Baseline tests are required when the workflow
+claims to have repaired a reproduced defect.
+
+Review rejection or test failure may trigger
+a bounded new proposal attempt.
+
+Repeated attempts are recorded separately.
+
+External operations are executed only through
+the existing authorization and sandbox controls.
+
+Approval must be bound to the concrete operation
+and current workspace state.
+
+A successful patch application does not establish
+that a task has been correctly repaired.
+
+Verified repair requires appropriate test evidence.
+
+## 15. Concurrency Model
+
+Parallel execution is introduced after
+sequential scheduling is validated.
+
+Only dependency-independent tasks with compatible
+resource access may execute concurrently.
+
+Initial concurrency is limited to read-only
+analysis and isolated proposal generation.
+
+Workspace modifications require exclusive
+coordination and fresh approval validation.
+
+SQLite connection ownership and transaction
+requirements must be respected.
+
+External operations must not be performed
+inside database write transactions.
+
+A timeout or cancelled future does not prove
+that an external operation has terminated.
+
+Concurrency must respect global budget
+reservations and cancellation boundaries.
+
+## 16. Evaluation Strategy
+
+Compare single-agent and multi-agent execution
+using equivalent task fixtures and settings.
+
+Record:
+
+- task completion rate
+- verified repair rate
+- public test pass rate
+- independent holdout pass rate
+- detected regression rate
+- model rounds
+- tool calls
+- actual API tokens
+- estimated input tokens
+- execution latency
+- approval latency
+- orchestration overhead
+- workflow failure reasons
+
+Use matched task and trial pairs.
+
+Failed and denied operations must remain
+visible in the evaluation results.
+
+Missing token usage must not be replaced with zero.
+
+Separate offline scripted experiments from
+live model experiments.
+
+Multi-agent execution is not assumed to be
+more accurate or more efficient.
+
+Report both improvements and regressions.
+
+## 17. Proposed Package Layout
+
+    src/devagent/
+        orchestration/
+            __init__.py
+            models.py
+            registry.py
+            planner.py
+            graph.py
+            scheduler.py
+            messages.py
+            artifacts.py
+            budget.py
+            engine.py
+
+Existing runtime, memory, coding, and context
+packages remain reusable.
+
+This layout is provisional and may evolve
+as implementation requirements become clearer.
+
+## 18. Implementation Roadmap
+
+### Phase 6.1
+Multi-agent architecture design.
+
+### Phase 6.2
+Agent domain models and registry.
+
+### Phase 6.3
+Task planning and dependency graph validation.
+
+### Phase 6.4
+Sequential workflow engine and task lifecycle.
+
+### Phase 6.5
+Structured agent communication.
+
+### Phase 6.6
+Shared artifacts and isolated execution context.
+
+### Phase 6.7
+Multi-agent coding workflow integration.
+
+### Phase 6.8
+Bounded parallel execution.
+
+### Phase 6.9
+Single-agent versus multi-agent evaluation.
+
+### Phase 6.10
+CLI integration, documentation, and release.
+
+## 19. Current Implementation Status
+
+This document describes the proposed Phase 6
+architecture.
+
+The multi-agent registry, workflow scheduler,
+message bus, shared artifact layer, and workflow
+recovery mechanisms have not yet been implemented.
+
+Existing single-agent runtime behavior remains
+unchanged.
+
+Implementation details will be validated against
+the current DevAgent interfaces before integration.
