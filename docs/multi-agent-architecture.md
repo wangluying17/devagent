@@ -699,7 +699,46 @@ cross-session memory retrieval, authenticated
 artifact provenance, encryption, durable storage,
 or workflow resume.
 
-Real agent invocation, runtime tool-policy
-enforcement, global model budgets, persistent
-workflow recovery, and parallel execution
-remain unimplemented.
+Phase 6.7 integrates multi-agent proposal generation
+with the existing approval-gated coding RepairLoop.
+
+Each proposal attempt constructs a sequential
+planning, coding, and review workflow.
+
+Planning and candidate evidence are transferred
+through workflow-local artifacts.
+
+The coder reuses the existing structured source
+proposer and deterministic patch generation.
+
+Review acceptance does not constitute human approval.
+
+Workspace modification, test authorization, sandbox
+execution, and deterministic repair verification
+remain the responsibility of the existing RepairLoop.
+
+A rejected candidate may be regenerated within
+the existing bounded repair attempt limit.
+
+Uncertain execution outcomes are not automatically
+retried.
+
+The tester role provides advisory analysis of real
+test metrics after an eligible repair result.
+It cannot change the authoritative verification status.
+
+Role-level model invocation counts and available
+provider token usage are recorded independently of
+repair proposal attempt counts.
+
+Missing usage remains unknown.
+
+The initial integration uses a maximum planning
+output of 2 KiB and candidate patch size of 12 KiB.
+Individual role requests are bounded by serialized
+byte size.
+
+This phase does not provide general-purpose
+tool-using agent execution, enforceable global
+monetary budgets, persistent workflow recovery,
+or parallel execution.

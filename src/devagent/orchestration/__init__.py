@@ -126,3 +126,30 @@ __all__ += [
     "TaskContext",
     "build_task_context",
 ]
+
+
+from devagent.orchestration.coding_executor import (
+    RoleMeter,
+    RoleCall,
+)
+
+from devagent.orchestration.coding_workflow import (
+    MultiAgentPatchProposer,
+    MultiAgentRepairResult,
+    ProposalAttempt,
+    build_proposal_plan,
+    repair_facts,
+    run_multi_agent_repair,
+)
+
+__all__ += [
+    "RoleMeter",
+    "RoleCall",
+    "MultiAgentPatchProposer",
+    "MultiAgentRepairResult",
+    "ProposalAttempt",
+    "build_proposal_plan",
+    "repair_facts",
+    "run_multi_agent_repair",
+]
+
