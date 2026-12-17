@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from devagent import cli
-from devagent.context.budget import ContextBudgetManager
+from devagent.context.budget import BudgetConfig, ContextBudgetManager
 from devagent.context.finalization import _tool_records, build_finalization_context
 from devagent.context.models import CodeChunk, RetrievalHit
 from devagent.context.token_counter import Utf8TokenEstimator, count_request_tokens
@@ -203,3 +203,102 @@ def test_inconsistent_actual_range_is_not_invented():
               "[requested: 1-99; returned: 1-3; truncated: true; next_start_line: 4]\n1: one\n2: two")
     result = build_finalization_context(history, None, ContextBudgetManager())
     assert not any(record.get("path") == "a.py" for record in _evidence(result))
+
+
+@pytest.mark.parametrize("path,action", [
+    ("inventory.py", "return inventory_limit_result"),
+    ("service.py", "raise InventoryLimitError()"),
+])
+def test_selected_control_flow_retains_preceding_condition_under_pressure(path, action):
+    history = [{"role": "system", "content": "safe"},
+               {"role": "user", "content": f"Explain inventory limits and {action.split()[0]} behavior"}]
+    source = (["def inventory_limit(items):"]
+              + [f"    note_{number} = 0" for number in range(1, 11)]
+              + ["    if not items:", f"        {action}"]
+              + [f"    unrelated_{number} = 0" for number in range(14, 25)])
+    numbered = "\n".join(f"{number}: {line}" for number, line in enumerate(source, 1))
+    _add_read(history, 1, path, 1, len(source), numbered)
+    _add_read(history, 2, "other.md", 1, 2,
+              "1: # inventory notes\n2: This text concerns other things.")
+    original = deepcopy(history)
+    budget = ContextBudgetManager(BudgetConfig(total_tokens=2778, reserved_output_tokens=2048))
+
+    result = build_finalization_context(history, None, budget)
+
+    assert history == original
+    assert result.input_tokens <= budget.config.input_limit
+    records = [record for record in _evidence(result) if record.get("path") == path]
+    selected_lines = {record["start_line"] + offset: text
+                      for record in records
+                      for offset, text in enumerate(record["content"].split("\n"))}
+    assert selected_lines[12] == "    if not items:"
+    assert selected_lines[13] == f"        {action}"
+    assert result.omitted > 0
+
+
+def test_relevant_document_remains_preferred_with_unrelated_code_and_tight_budget(capsys):
+    history = [{"role": "system", "content": "safe"},
+               {"role": "user", "content": "Assess candidate Python testing skills"}]
+    _add_read(history, 1, "candidate.md", 1, 2,
+              "1: # Candidate skills\n2: Python and testing experience")
+    source = (["def arithmetic():"]
+              + [f"    amount_{number} = {number}" for number in range(1, 12)]
+              + ["    return 1"])
+    numbered = "\n".join(f"{number}: {line}" for number, line in enumerate(source, 1))
+    _add_read(history, 2, "math.py", 1, len(source), numbered)
+    original = deepcopy(history)
+    budget = ContextBudgetManager(BudgetConfig(total_tokens=2508, reserved_output_tokens=2048))
+
+    result = build_finalization_context(history, None, budget)
+
+    assert history == original
+    assert result.input_tokens <= budget.config.input_limit
+    assert result.omitted > 0
+    evidence = _evidence(result)
+    assert any(record.get("path") == "candidate.md"
+               and record["content"] == "# Candidate skills\nPython and testing experience"
+               for record in evidence)
+    metric = RoundMetrics(1, 100, 100, 0, finalization_diagnostics=result.summary())
+    cli.print_tool_diagnostics(ExecutionResult("", 1, [], round_metrics=(metric,)))
+    assert "Python and testing experience" not in capsys.readouterr().err
+
+
+def test_control_flow_evidence_does_not_merge_across_gaps_or_conflicts():
+    history = [{"role": "system", "content": "safe"},
+               {"role": "user", "content": "Explain gate conditions and return behavior"}]
+    _add_read(history, 1, "gate.py", 12, 12, "12:     if not allowed:")
+    _add_read(history, 2, "gate.py", 14, 14, "14:         return denied")
+    _add_read(history, 3, "gate.py", 12, 12, "12:     if not permitted:")
+    original = deepcopy(history)
+
+    result = build_finalization_context(history, None, ContextBudgetManager())
+
+    assert history == original
+    records = [record for record in _evidence(result) if record.get("path") == "gate.py"]
+    assert {(record["start_line"], record["end_line"], record["content"],
+             record.get("conflict", False)) for record in records} == {
+                 (12, 12, "    if not allowed:", True),
+                 (12, 12, "    if not permitted:", True),
+                 (14, 14, "        return denied", False),
+             }
+
+
+def test_control_flow_evidence_keeps_retrieval_and_tool_sources_distinct():
+    history = [{"role": "system", "content": "safe"},
+               {"role": "user", "content": "Explain gate conditions and return behavior"}]
+    _add_read(history, 1, "gate.py", 13, 13, "13:         return denied")
+    original = deepcopy(history)
+    budget = ContextBudgetManager()
+    hit = RetrievalHit(CodeChunk("gate.py", "gate", "function", 12, 12,
+                                 "    if not allowed:"), 1.0)
+    packed = budget.pack(history[:2], [], [hit])
+
+    result = build_finalization_context(history, packed, budget)
+
+    assert history == original
+    records = [record for record in _evidence(result) if record.get("path") == "gate.py"]
+    assert {(record["source"], record["start_line"], record["end_line"], record["content"])
+            for record in records} == {
+                ("retrieval", 12, 12, "    if not allowed:"),
+                ("tool", 13, 13, "        return denied"),
+            }

@@ -589,3 +589,36 @@ Test reports may be influenced by repository code.
 
 Repair orchestration is process-local. Persistent recovery,
 approval replay, and CLI integration are separate concerns.
+
+## Coding repair CLI
+
+The `devagent repair` subcommand provides an interactive
+entry point for the bounded autonomous repair workflow.
+
+Unlike the benchmark subprocess adapter, the CLI uses
+the existing provider directly through dependency
+injection.
+
+The model provider is initialized lazily. A denied
+baseline execution or an already passing baseline
+does not require a model proposal.
+
+Structured source proposals are the default.
+Unified diff proposals remain available for comparison.
+
+The CLI separates human-readable approval prompts
+from optional JSON execution summaries.
+
+Usage metrics are collected from observed provider
+responses. Missing or stale usage is not counted
+as complete consumption.
+
+The existing task execution and persistent state
+commands remain separate from the coding repair CLI.
+
+Repair approvals are process-local. Interrupted repair
+execution does not provide automatic rollback or
+persistent continuation.
+
+The repair CLI requires an interactive terminal and
+does not provide automatic approval for live patches.

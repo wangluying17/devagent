@@ -17,8 +17,9 @@ multiple agent applications, including:
 - Coding Agent: software engineering automation
 - Career Agent: job matching and application assistance
 
-Both applications currently support read-only analysis
-through a shared agent runtime.
+Both applications support read-only analysis through a
+shared agent runtime. The coding agent also supports
+bounded, approval-gated Python repair.
 
 ## Features
 
@@ -333,6 +334,54 @@ devagent "Analyze resume and job description matching" \
 The career example uses fictional candidate profiles and
 job descriptions.
 
+## Autonomous Coding Repair
+
+DevAgent supports bounded Python code repair with
+structured model proposals, deterministic patch
+generation, explicit human approval, isolated Docker
+test execution, and regression verification.
+
+Build the local sandbox image:
+
+```bash
+docker build --pull=false \
+  -t devagent-pytest:0.1.0 docker/pytest
+```
+
+Run a repair task:
+
+```bash
+devagent repair "Fix the incorrect addition function" \
+  --workspace ./calculator \
+  --editable calculator.py \
+  --max-attempts 3
+```
+
+Structured source proposals are used by default.
+The original unified diff proposal format remains
+available through `--proposal-format diff`.
+
+### Coding Agent benchmark
+
+In the final six-task synthetic Python benchmark,
+the structured proposal approach achieved:
+
+- 6/6 independently verified repairs.
+- No detected regressions.
+- One model proposal per task.
+- 43.36% fewer API tokens than the diff-with-retry approach.
+
+The benchmark is small and does not establish repair
+performance on arbitrary software repositories.
+
+Human approval is required before patch application
+and sandbox execution. Repair tasks may send selected
+source code and test feedback to the configured model
+provider.
+
+See [Coding Agent Benchmark](docs/evaluation/coding-agent-benchmark.md)
+for the full evaluation methodology and limitations.
+
 ## Built-in Skills
 
 | Skill | Purpose |
@@ -415,8 +464,8 @@ with Python 3.11.
 - Structured tool argument validation.
 - Trusted local skill directories.
 - No automatic external submissions.
-- No autonomous code modification or execution sandbox.
-- No persistent memory or checkpoint recovery.
+- Coding repair and sandbox execution require explicit human approval.
+- Persistent execution and checkpoint recovery are opt-in.
 
 Current filesystem restrictions are application-level
 controls rather than operating-system-level isolation.

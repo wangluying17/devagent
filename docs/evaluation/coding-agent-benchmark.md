@@ -127,8 +127,8 @@ Binary search still failed during hunk validation or patch context matching.
 The second run consumed approximately 72.7% more tokens without improving its
 verified repair rate. These are two small runs, not evidence of a general cost
 or quality difference. They motivated trying structured source proposals to
-avoid having the model count hunk lines; no structured-mode live results have
-been measured yet.
+avoid having the model count hunk lines. The subsequent structured-mode
+results are reported in the final ablation below.
 
 ## Limitations
 
