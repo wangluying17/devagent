@@ -4,7 +4,11 @@
 from datetime import datetime, timezone
 from enum import Enum
 from uuid import UUID, uuid4
-
+from devagent.orchestration.artifacts import (
+    ArtifactRef,
+    ArtifactStore,
+    ArtifactStoreError,
+)
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -47,26 +51,42 @@ class MessageType(str, Enum):
     TASK_RESULT = "task_result"
 
 
+
 class TaskResultPayload(BaseModel):
-    """Untrusted output from a completed task."""
+    """Inline result or artifact reference."""
 
     model_config = ConfigDict(
         frozen=True,
         extra="forbid",
     )
 
-    output: TaskOutput
+    output: TaskOutput | None = None
 
-    @field_validator("output")
-    @classmethod
-    def validate_output(cls, value):
+    artifact_ref: ArtifactRef | None = None
 
-        if not value.strip():
+    @model_validator(mode="after")
+    def validate_payload(self):
+
+        if (
+            (self.output is None)
+            == (self.artifact_ref is None)
+        ):
+
+            raise ValueError(
+                "provide exactly one message "
+                "output or artifact reference"
+            )
+
+        if (
+            self.output is not None
+            and not self.output.strip()
+        ):
+
             raise ValueError(
                 "message output must not be empty"
             )
 
-        return value
+        return self
 
 
 class AgentMessage(BaseModel):
@@ -114,6 +134,7 @@ class AgentMessage(BaseModel):
             timezone.utc
         )
 
+
     @model_validator(mode="after")
     def validate_route(self):
 
@@ -123,7 +144,25 @@ class AgentMessage(BaseModel):
                 "message cannot target its source task"
             )
 
+        reference = self.payload.artifact_ref
+
+        if reference is not None:
+
+            if (
+                reference.workflow_id
+                != self.workflow_id
+                or reference.producer_task_id
+                != self.source_task_id
+                or reference.producer_agent_id
+                != self.sender_agent_id
+            ):
+
+                raise ValueError(
+                    "artifact provenance mismatch"
+                )
+
         return self
+
 
 
 class MessageBus:
@@ -134,6 +173,7 @@ class MessageBus:
         graph: TaskGraph,
         *,
         max_messages: int = MAX_MESSAGES,
+        artifact_store: ArtifactStore | None = None,
     ):
 
         if not isinstance(graph, TaskGraph):
@@ -149,8 +189,33 @@ class MessageBus:
                 "invalid message capacity"
             )
 
+
+        if artifact_store is not None:
+
+            if (
+                not isinstance(
+                    artifact_store,
+                    ArtifactStore,
+                )
+                or artifact_store.plan != graph.plan
+                or len(artifact_store) != 0
+            ):
+
+                raise MessageBusError(
+                    "artifact store does not match "
+                    "a new message bus"
+                )
+
         self._graph = graph
-        self._workflow_id = uuid4()
+
+        self._artifact_store = artifact_store
+
+        self._workflow_id = (
+            artifact_store.workflow_id
+            if artifact_store is not None
+            else uuid4()
+        )
+
 
         self._messages: list[AgentMessage] = []
 
@@ -264,9 +329,30 @@ class MessageBus:
                 "message capacity exceeded"
             )
 
-        payload = TaskResultPayload(
-            output=state.output,
-        )
+
+        if self._artifact_store is None:
+
+            payload = TaskResultPayload(
+                output=state.output,
+            )
+
+        else:
+
+            try:
+                reference = self._artifact_store.commit(
+                    state
+                )
+
+            except ArtifactStoreError:
+
+                raise MessageBusError(
+                    "artifact publication failed"
+                ) from None
+
+            payload = TaskResultPayload(
+                artifact_ref=reference,
+            )
+
 
         pending = []
 

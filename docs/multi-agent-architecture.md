@@ -662,7 +662,44 @@ Message history is in-memory only and does not
 provide durable delivery, authenticated provenance,
 or distributed communication guarantees.
 
+Phase 6.6 implements workflow-local shared artifact
+storage and task-specific context selection.
+
+Each completed task can produce one immutable
+artifact reference containing an artifact identifier,
+workflow identifier, producer information,
+UTF-8 content size, and SHA-256 checksum.
+
+The workflow engine now publishes task results
+through artifact references instead of embedding
+complete result content in its messages.
+
+Artifact access is restricted to declared direct
+task dependencies.
+
+The store rejects duplicate commits, cross-workflow
+references, invalid provenance, incomplete tasks,
+capacity violations, and integrity mismatches.
+
+Task context selection uses a separate evidence
+byte budget and records omitted artifacts.
+
+The legacy dependency output interface remains
+available for compatibility. It is not bounded
+by the task context evidence budget.
+
+Future model executors must construct prompts
+from the selected task context instead of
+automatically including all legacy dependencies.
+
+Artifact storage remains in-memory.
+
+The current implementation does not provide
+cross-session memory retrieval, authenticated
+artifact provenance, encryption, durable storage,
+or workflow resume.
+
 Real agent invocation, runtime tool-policy
-enforcement, global model budgets, shared artifact
-storage, persistent workflow recovery, and parallel
-execution remain unimplemented.
+enforcement, global model budgets, persistent
+workflow recovery, and parallel execution
+remain unimplemented.

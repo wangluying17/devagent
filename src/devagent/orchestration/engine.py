@@ -5,6 +5,19 @@ from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
 
+from devagent.orchestration.artifacts import (
+    ArtifactRef,
+    ArtifactStore,
+    ArtifactStoreError,
+)
+
+from devagent.orchestration.task_context import (
+    DEFAULT_EVIDENCE_BYTES,
+    TaskContext,
+    build_task_context,
+    validate_evidence_budget,
+)
+
 from devagent.orchestration.messages import (
     AgentMessage,
     MessageBus,
@@ -62,6 +75,7 @@ class TaskRequest:
     messages: tuple[
         AgentMessage, ...
     ] = ()
+    context: TaskContext | None = None
 
 
 class TaskExecutor(Protocol):
@@ -101,6 +115,7 @@ class WorkflowResult:
     messages: tuple[AgentMessage, ...] = ()
 
     diagnostic: str | None = None
+    artifacts: tuple[ArtifactRef, ...] = ()
 
     def get_task(
         self,
@@ -142,13 +157,27 @@ class WorkflowResult:
 class WorkflowEngine:
     """Execute a validated DAG sequentially."""
 
+
     def __init__(
         self,
         registry: AgentRegistry,
         executor: TaskExecutor,
+        *,
+        max_evidence_bytes: int = (
+            DEFAULT_EVIDENCE_BYTES
+        ),
     ):
+
+        validate_evidence_budget(
+            max_evidence_bytes
+        )
+
         self.registry = registry
         self.executor = executor
+
+        self.max_evidence_bytes = (
+            max_evidence_bytes
+        )
 
     def run(
         self,
@@ -163,7 +192,12 @@ class WorkflowEngine:
 
         order = graph.topological_order()
 
-        bus = MessageBus(graph)
+        store = ArtifactStore(graph)
+
+        bus = MessageBus(
+            graph,
+            artifact_store=store,
+        )
 
         states = {
             task_id: TaskState(
@@ -225,6 +259,7 @@ class WorkflowEngine:
                 workflow_id=bus.workflow_id,
                 messages=bus.history(),
                 diagnostic=diagnostic,
+                artifacts=store.references(),
             )
 
         for task_id in order:
@@ -283,33 +318,75 @@ class WorkflowEngine:
                     "dependency_message_mismatch",
                 )
 
+
             dependency_outputs = []
+            references = []
 
-            for dep in dependencies:
+            try:
 
-                message = by_source[
-                    dep.task_id
-                ]
+                for dep in dependencies:
 
-                if (
-                    message.workflow_id != bus.workflow_id
-                    or message.target_task_id != task_id
-                    or message.recipient_agent_id
-                    != task.agent_id
-                    or message.payload.output
-                    != dep.output
-                ):
+                    message = by_source[
+                        dep.task_id
+                    ]
 
-                    return snapshot(
-                        WorkflowStatus.INTERRUPTED,
-                        "dependency_message_mismatch",
+                    reference = (
+                        message.payload.artifact_ref
                     )
 
-                dependency_outputs.append(
-                    DependencyOutput(
-                        task_id=dep.task_id,
-                        output=message.payload.output,
+                    if (
+                        message.workflow_id
+                        != bus.workflow_id
+                        or message.target_task_id
+                        != task_id
+                        or message.recipient_agent_id
+                        != task.agent_id
+                        or reference is None
+                        or message.payload.output
+                        is not None
+                    ):
+
+                        raise ArtifactStoreError(
+                            "invalid dependency message"
+                        )
+
+                    content = store.read_for_task(
+                        reference,
+                        task_id,
                     )
+
+                    if content != dep.output:
+
+                        raise ArtifactStoreError(
+                            "dependency artifact mismatch"
+                        )
+
+                    references.append(
+                        reference
+                    )
+
+                    # preserve the existing executor interface
+                    dependency_outputs.append(
+                        DependencyOutput(
+                            task_id=dep.task_id,
+                            output=content,
+                        )
+                    )
+
+                context = build_task_context(
+                    store,
+                    task_id,
+                    tuple(references),
+                    max_evidence_bytes=(
+                        self.max_evidence_bytes
+                    ),
+                )
+
+            except ArtifactStoreError:
+
+                return snapshot(
+                    WorkflowStatus.INTERRUPTED,
+                    "dependency_artifact_mismatch",
                 )
 
             request = TaskRequest(
@@ -321,7 +398,9 @@ class WorkflowEngine:
                 ),
                 workflow_id=bus.workflow_id,
                 messages=messages,
+                context=context,
             )
+
 
             change(
                 task_id,
