@@ -131,6 +131,56 @@ def _tool_records(history: list[dict]) -> list[dict]:
     return records
 
 
+_CONTROL_HEADER = re.compile(
+    r"^(?:async\s+)?(?:if|elif|else|for|while|try|except|finally|with|match|case)\b"
+    r".*:\s*(?:#.*)?$"
+)
+
+
+def _indent(line: str) -> int:
+    expanded = line.expandtabs(8)
+    return len(expanded) - len(expanded.lstrip())
+
+
+def _evidence_ranges(path: str, numbers: list[int], lines: dict) -> list[list[int]]:
+    """Split observed lines without separating a nearby Python guard from its body."""
+    ranges: list[list[int]] = []
+    start = 0
+    while start < len(numbers):
+        end = start + 1
+        while (end < len(numbers) and end - start < 12
+               and numbers[end] == numbers[end - 1] + 1):
+            end += 1
+
+        if (path.endswith(".py") and end < len(numbers)
+                and numbers[end] == numbers[end - 1] + 1):
+            following = end
+            lookahead_limit = min(len(numbers), end + 12)
+            while (following < lookahead_limit and numbers[following] == numbers[end] + following - end
+                   and (not lines[numbers[following]][0].strip()
+                        or lines[numbers[following]][0].lstrip().startswith("#"))):
+                following += 1
+            if (following < lookahead_limit
+                    and numbers[following] == numbers[end] + following - end):
+                following_indent = _indent(lines[numbers[following]][0])
+                for boundary in range(end - 1, start, -1):
+                    header = lines[numbers[boundary]][0]
+                    if not _CONTROL_HEADER.fullmatch(header.strip()):
+                        continue
+                    header_indent = _indent(header)
+                    if following_indent <= header_indent:
+                        continue
+                    tail = [lines[number][0] for number in numbers[boundary + 1:following]
+                            if lines[number][0].strip() and not lines[number][0].lstrip().startswith("#")]
+                    if all(_indent(line) > header_indent for line in tail):
+                        end = boundary
+                        break
+
+        ranges.append(numbers[start:end])
+        start = end
+    return ranges
+
+
 def build_finalization_context(
     messages: list[dict],
     initial_context: PackedContext | None,
@@ -192,15 +242,7 @@ def build_finalization_context(
     # compact contiguous lines; never present gaps as a continuous range
     candidates = list(conflicts)
     for (path, source), lines in grouped.items():
-        current = []
-        for number in sorted(lines):
-            if current and (number != current[-1] + 1 or len(current) == 12):
-                candidates.append(({"source": source, "path": path, "start_line": current[0],
-                                    "end_line": current[-1], "content": "\n".join(lines[n][0] for n in current)},
-                                   max(lines[n][1] for n in current)))
-                current = []
-            current.append(number)
-        if current:
+        for current in _evidence_ranges(path, sorted(lines), lines):
             candidates.append(({"source": source, "path": path, "start_line": current[0],
                                 "end_line": current[-1], "content": "\n".join(lines[n][0] for n in current)},
                                max(lines[n][1] for n in current)))

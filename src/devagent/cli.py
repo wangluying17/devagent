@@ -360,6 +360,21 @@ def main(
         )
 
         return state_main(argv[1:])
+    # route coding repair commands separately
+    if argv and argv[0] == "repair":
+
+        from devagent.coding.repair_cli import (
+            main as repair_main,
+        )
+
+        return repair_main(
+            argv[1:],
+            provider_factory=lambda: (
+                DeepSeekProvider(
+                    load_settings()
+                )
+            ),
+        )
 
     parser = argparse.ArgumentParser(
         prog="devagent",

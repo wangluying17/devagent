@@ -1,3 +1,40 @@
+## [0.5.0]
+
+### Added
+
+- Coding Agent execution policies for analyze, patch
+  and repair modes.
+- Strict unified diff preview and approved patch
+  application.
+- Docker-isolated Python and pytest execution.
+- Structured test reports and regression comparison.
+- Explicit human approval with operation digests,
+  expiration and single-use authorization.
+- Bounded autonomous repair with model failure feedback.
+- Invalid hunk feedback and limited proposal retries.
+- Structured source proposals with deterministic
+  unified diff generation.
+- Independent holdout verification and coding
+  benchmark evaluation.
+- Interactive `devagent repair` CLI with provider
+  usage accounting and JSON execution summaries.
+
+### Security
+
+- Existing workspace files are modified only after
+  explicit approval.
+- Model-generated patches are restricted to authorized
+  Python source files.
+- Sandbox execution uses a restricted local container.
+- Missing usage and unverified repairs remain explicit.
+
+### Limitations
+
+- Single-file Python patches per repair attempt.
+- No automatic rollback for unsuccessful repair tasks.
+- No durable recovery of coding repair executions.
+- Limited synthetic benchmark coverage.
+
 # Changelog
 
 All notable changes to DevAgent are documented here.
