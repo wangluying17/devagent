@@ -3,6 +3,13 @@
 
 from dataclasses import dataclass
 from typing import Protocol
+from uuid import UUID
+
+from devagent.orchestration.messages import (
+    AgentMessage,
+    MessageBus,
+    MessageBusError,
+)
 
 from devagent.orchestration.models import AgentSpec
 
@@ -50,6 +57,12 @@ class TaskRequest:
         DependencyOutput, ...
     ] = ()
 
+    workflow_id: UUID | None = None
+
+    messages: tuple[
+        AgentMessage, ...
+    ] = ()
+
 
 class TaskExecutor(Protocol):
     """Abstract task execution interface."""
@@ -82,6 +95,12 @@ class WorkflowResult:
     dispatch_order: tuple[str, ...]
 
     transitions: tuple[TaskTransition, ...]
+
+    workflow_id: UUID | None = None
+
+    messages: tuple[AgentMessage, ...] = ()
+
+    diagnostic: str | None = None
 
     def get_task(
         self,
@@ -135,7 +154,7 @@ class WorkflowEngine:
         self,
         plan: WorkflowPlan,
     ) -> WorkflowResult:
-        """Run a new workflow without automatic retries."""
+        """Run a new isolated workflow."""
 
         graph = validate_plan(
             plan,
@@ -144,6 +163,8 @@ class WorkflowEngine:
 
         order = graph.topological_order()
 
+        bus = MessageBus(graph)
+
         states = {
             task_id: TaskState(
                 task_id=task_id,
@@ -151,7 +172,6 @@ class WorkflowEngine:
             for task_id in order
         }
 
-        # resolve agent specifications before dispatch
         agents = {
             task.task_id: self.registry.get(
                 task.agent_id
@@ -186,7 +206,10 @@ class WorkflowEngine:
                 )
             )
 
-        def snapshot(status):
+        def snapshot(
+            status,
+            diagnostic=None,
+        ):
             return WorkflowResult(
                 status=status,
                 tasks=tuple(
@@ -199,6 +222,9 @@ class WorkflowEngine:
                 transitions=tuple(
                     transitions
                 ),
+                workflow_id=bus.workflow_id,
+                messages=bus.history(),
+                diagnostic=diagnostic,
             )
 
         for task_id in order:
@@ -210,7 +236,6 @@ class WorkflowEngine:
                 for dependency in task.depends_on
             )
 
-            # do not dispatch a task with failed prerequisites
             if any(
                 dep.status in {
                     TaskStatus.FAILED,
@@ -239,19 +264,51 @@ class WorkflowEngine:
                     "workflow dependency invariant violated"
                 )
 
+            # obtain committed dependency messages
+            messages = bus.inbox(task_id)
+
+            by_source = {
+                message.source_task_id: message
+                for message in messages
+            }
+
+            if (
+                len(by_source) != len(messages)
+                or set(by_source)
+                != set(task.depends_on)
+            ):
+
+                return snapshot(
+                    WorkflowStatus.INTERRUPTED,
+                    "dependency_message_mismatch",
+                )
+
             dependency_outputs = []
 
             for dep in dependencies:
 
-                if dep.output is None:
-                    raise RuntimeError(
-                        "completed dependency has no output"
+                message = by_source[
+                    dep.task_id
+                ]
+
+                if (
+                    message.workflow_id != bus.workflow_id
+                    or message.target_task_id != task_id
+                    or message.recipient_agent_id
+                    != task.agent_id
+                    or message.payload.output
+                    != dep.output
+                ):
+
+                    return snapshot(
+                        WorkflowStatus.INTERRUPTED,
+                        "dependency_message_mismatch",
                     )
 
                 dependency_outputs.append(
                     DependencyOutput(
                         task_id=dep.task_id,
-                        output=dep.output,
+                        output=message.payload.output,
                     )
                 )
 
@@ -262,6 +319,8 @@ class WorkflowEngine:
                 dependencies=tuple(
                     dependency_outputs
                 ),
+                workflow_id=bus.workflow_id,
+                messages=messages,
             )
 
             change(
@@ -287,7 +346,20 @@ class WorkflowEngine:
                 diagnostic=diagnostic,
             )
 
-            # suspension must stop further dispatch
+            if status is TaskStatus.COMPLETED:
+
+                try:
+                    bus.publish_result(
+                        states[task_id]
+                    )
+
+                except MessageBusError:
+
+                    return snapshot(
+                        WorkflowStatus.INTERRUPTED,
+                        "message_publication_failed",
+                    )
+
             if status is TaskStatus.WAITING_APPROVAL:
 
                 return snapshot(
@@ -338,8 +410,6 @@ class WorkflowEngine:
 
         except Exception:
 
-            # an exception does not establish whether
-            # an external operation has completed
             return (
                 TaskStatus.INTERRUPTED,
                 None,
