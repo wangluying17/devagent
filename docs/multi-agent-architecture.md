@@ -599,7 +599,36 @@ rather than accepted from the model proposal.
 Graph readiness only represents satisfied dependencies.
 It does not authorize task execution.
 
-The workflow scheduler, runtime task state machine,
-model-driven planning invocation, message bus,
-shared artifact layer, workflow persistence, and
-multi-agent execution integration remain unimplemented.
+Phase 6.4 implements an independent sequential
+workflow engine, immutable task execution states,
+validated state transitions, a task executor
+protocol, dependency result propagation, and
+in-memory execution summaries.
+
+The engine schedules tasks in deterministic
+topological order.
+
+Confirmed task failures block dependent tasks.
+Independent tasks may continue.
+
+Approval requests and uncertain execution results
+suspend the workflow and stop further dispatch.
+
+Execution exceptions are not interpreted as
+confirmed external operation failures.
+
+Automatic retries are not supported.
+
+The engine does not provide workflow resume.
+Suspension snapshots are not durable checkpoints.
+
+Dependency outputs are untrusted data and do not
+grant additional tool permissions.
+
+The initial executor interface is validated
+using offline fake executors.
+
+Real agent invocation, runtime tool-policy
+enforcement, global model budgets, structured
+agent messaging, persistent workflow recovery,
+and parallel execution remain unimplemented.

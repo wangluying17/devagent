@@ -32,6 +32,26 @@ from devagent.orchestration.planner import (
     build_coding_plan,
 )
 
+from devagent.orchestration.state import (
+    TaskStatus,
+    WorkflowStatus,
+    ExecutionOutcome,
+    TaskDiagnostic,
+    TaskTransitionError,
+    TaskExecutionResult,
+    TaskState,
+    transition_task,
+)
+
+from devagent.orchestration.engine import (
+    DependencyOutput,
+    TaskRequest,
+    TaskExecutor,
+    TaskTransition,
+    WorkflowResult,
+    WorkflowEngine,
+)
+
 
 __all__ = [
     "AgentRole",
@@ -50,4 +70,18 @@ __all__ = [
     "validate_plan",
     "parse_plan",
     "build_coding_plan",
+    "TaskStatus",
+    "WorkflowStatus",
+    "ExecutionOutcome",
+    "TaskDiagnostic",
+    "TaskTransitionError",
+    "TaskExecutionResult",
+    "TaskState",
+    "transition_task",
+    "DependencyOutput",
+    "TaskRequest",
+    "TaskExecutor",
+    "TaskTransition",
+    "WorkflowResult",
+    "WorkflowEngine",
 ]
