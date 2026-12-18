@@ -139,6 +139,7 @@ class MultiAgentPatchProposer:
         ] = []
 
         self._previous_review = None
+        self.review_rejections = 0
 
     def propose(
         self,
@@ -232,11 +233,10 @@ class MultiAgentPatchProposer:
         )
 
         if review["decision"] == "reject":
-
+            self.review_rejections += 1
             self._previous_review = (
                 review["feedback"]
             )
-
             raise RetryableProposalError(
                 "reviewer rejected candidate patch"
             )
@@ -327,6 +327,9 @@ class MultiAgentRepairResult:
 
     usage: dict
 
+    review_rejections: int = 0
+
+    budget_denials: int = 0
 
 _TESTER_ELIGIBLE = {
     RepairStatus.VERIFIED,
@@ -467,4 +470,8 @@ def run_multi_agent_repair(
         tester_status=tester_status,
         tester_note=tester_note,
         usage=usage,
+        review_rejections=(
+            proposer.review_rejections
+        ),
+        budget_denials=budget.denied,
     )

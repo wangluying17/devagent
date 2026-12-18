@@ -585,7 +585,12 @@ class ReferenceSourceProvider:
             raise RuntimeError("tools are not permitted")
         return {
             "role": "assistant",
-            "content": json.dumps({"path": "solution.py", "source": self.task.reference_source}),
+            "content": json.dumps(
+                {
+                    "path": "solution.py",
+                    "source": self.task.reference_source,
+                }
+            ),
         }
 
 
@@ -716,6 +721,13 @@ class TrialRecord:
 
     diagnostic: str
     proposal_format: str = "diff"
+    strategy: str = "single"
+    provider_backend: str = "cli"
+    model_call_limit: int | None = None
+    review_rejections: int | None = None
+    budget_denials: int | None = None
+    tester_status: str | None = None
+    role_usage_json: str | None = None
 
 
 def expected_nodeids(
@@ -763,18 +775,98 @@ def evaluate_trial(
     reviewer,
     max_attempts: int = 3,
     proposal_format: str = "diff",
+    strategy: str = "single",
+    provider_factory=None,
+    multi_max_model_calls: int | None = None,
 ) -> TrialRecord:
 
     if mode not in (
         "scripted",
         "live",
     ):
+
         raise ValueError(
             "invalid benchmark mode"
         )
 
-    if proposal_format not in ("diff", "structured"):
-        raise ValueError("invalid proposal format")
+    if proposal_format not in (
+        "diff",
+        "structured",
+    ):
+
+        raise ValueError(
+            "invalid proposal format"
+        )
+
+    if strategy not in (
+        "single",
+        "multi",
+    ):
+
+        raise ValueError(
+            "invalid benchmark strategy"
+        )
+
+    if (
+        mode == "scripted"
+        and provider_factory is not None
+    ):
+
+        raise ValueError(
+            "scripted mode must not use a live provider"
+        )
+
+    if strategy == "multi":
+
+        if proposal_format != "structured":
+
+            raise ValueError(
+                "multi-agent requires structured proposals"
+            )
+
+        if (
+            mode == "live"
+            and provider_factory is None
+        ):
+
+            raise ValueError(
+                "multi-agent live mode requires a direct provider"
+            )
+
+    if multi_max_model_calls is not None:
+
+        if (
+            strategy != "multi"
+            or type(multi_max_model_calls) is not int
+            or multi_max_model_calls <= 0
+        ):
+
+            raise ValueError(
+                "invalid multi-agent model call limit"
+            )
+
+    backend = (
+        "reference"
+        if mode == "scripted"
+        else (
+            "direct"
+            if provider_factory is not None
+            else "cli"
+        )
+    )
+
+    model_call_limit = (
+        (
+            multi_max_model_calls
+            if multi_max_model_calls is not None
+            else max_attempts * 3 + 1
+        )
+        if strategy == "multi"
+        else max_attempts
+    )
+
+    multi_result = None
+    role_usage_json = None
 
     started = monotonic()
 
@@ -898,6 +990,25 @@ def evaluate_trial(
             ),
 
             diagnostic=diagnostic,
+            strategy=strategy,
+            provider_backend=backend,
+            model_call_limit=model_call_limit,
+            review_rejections=(
+                multi_result.review_rejections
+                if multi_result is not None
+                else None
+            ),
+            budget_denials=(
+                multi_result.budget_denials
+                if multi_result is not None
+                else None
+            ),
+            tester_status=(
+                multi_result.tester_status
+                if multi_result is not None
+                else None
+            ),
+            role_usage_json=role_usage_json,
         )
 
     try:
@@ -936,40 +1047,106 @@ def evaluate_trial(
                 gate
             )
 
-            if mode == "scripted":
+            if strategy == "multi":
 
-                proposer = (
-                    ReferenceProposer(task)
-                    if proposal_format == "diff"
-                    else StructuredModelPatchProposer(ReferenceSourceProvider(task))
+                from devagent.orchestration.benchmark import (
+                    BenchmarkDirectProvider,
+                    ReferenceMultiRoleProvider,
+                )
+
+                from devagent.orchestration.coding_workflow import (
+                    run_multi_agent_repair,
+                )
+
+                if mode == "scripted":
+
+                    provider = ReferenceMultiRoleProvider(
+                        task
+                    )
+
+                else:
+
+                    provider = BenchmarkDirectProvider(
+                        provider_factory(),
+                        ledger,
+                    )
+
+                multi_result = run_multi_agent_repair(
+                    actions=actions,
+                    provider=provider,
+                    human_reviewer=timed_reviewer,
+                    task=task.description,
+                    editable_files=(
+                        "solution.py",
+                    ),
+                    max_attempts=max_attempts,
+                    max_model_calls=model_call_limit,
+                )
+
+                repair = multi_result.repair
+
+                role_usage_json = json.dumps(
+                    multi_result.usage,
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
                 )
 
             else:
 
-                proposer_type = (
-                    ModelPatchProposer if proposal_format == "diff"
-                    else StructuredModelPatchProposer
-                )
-                proposer = proposer_type(
-                    BenchmarkCliProvider(
-                        public_root,
-                        ledger,
+                if mode == "scripted":
+
+                    proposer = (
+                        ReferenceProposer(task)
+                        if proposal_format == "diff"
+                        else StructuredModelPatchProposer(
+                            ReferenceSourceProvider(task)
+                        )
                     )
+
+                else:
+
+                    proposer_type = (
+                        ModelPatchProposer
+                        if proposal_format == "diff"
+                        else StructuredModelPatchProposer
+                    )
+
+                    if provider_factory is None:
+
+                        provider = BenchmarkCliProvider(
+                            public_root,
+                            ledger,
+                        )
+
+                    else:
+
+                        from devagent.orchestration.benchmark import (
+                            BenchmarkDirectProvider,
+                        )
+
+                        provider = BenchmarkDirectProvider(
+                            provider_factory(),
+                            ledger,
+                        )
+
+                    proposer = proposer_type(
+                        provider
+                    )
+
+                loop = RepairLoop(
+                    actions,
+                    proposer,
+                    timed_reviewer,
+                    editable_files=(
+                        "solution.py",
+                    ),
+                    max_attempts=max_attempts,
                 )
 
-            loop = RepairLoop(
-                actions,
-                proposer,
-                timed_reviewer,
-                editable_files=(
-                    "solution.py",
-                ),
-                max_attempts=max_attempts,
-            )
-
-            repair = loop.run(
-                task.description
-            )
+                repair = loop.run(
+                    task.description
+                )
 
             snapshot = source_snapshot(
                 public_root

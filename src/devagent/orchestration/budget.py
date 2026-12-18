@@ -22,6 +22,7 @@ class ModelCallBudget:
 
         self._limit = max_model_calls
         self._attempted = 0
+        self._denied = 0
         self._lock = Lock()
 
     @property
@@ -40,12 +41,20 @@ class ModelCallBudget:
         with self._lock:
             return self._limit - self._attempted
 
+    @property
+    def denied(self) -> int:
+
+        with self._lock:
+            return self._denied
+
     def reserve(self) -> int:
-        """Reserve one attempt without allowing refunds."""
 
         with self._lock:
 
             if self._attempted >= self._limit:
+
+                self._denied += 1
+
                 raise ModelCallBudgetExceeded(
                     "global model call budget exhausted"
                 )
