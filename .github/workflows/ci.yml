@@ -66,6 +66,8 @@ jobs:
         run: |
           devagent --help
           devagent --list-skills
+          devagent repair --help
+          python scripts/eval_multi_agent.py --help
       
       - name: Smoke test persistent CLI
         run: |

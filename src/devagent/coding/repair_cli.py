@@ -185,6 +185,7 @@ class MeteredProvider:
 
         self.provider_factory = provider_factory
         self.provider = None
+        self.last_usage = None
 
         self.attempted = 0
         self.complete_usage = 0
@@ -270,6 +271,8 @@ class MeteredProvider:
         tool_choice=None,
     ):
 
+        self.last_usage = None
+
         if (
             tools is not None
             or tool_choice is not None
@@ -306,13 +309,22 @@ class MeteredProvider:
                 self.provider
             )
 
-            # avoid counting stale usage after a failed call
+            # do not reuse usage from a previous request
             if (
                 usage is not None
                 and usage is not previous_usage
             ):
 
+                previous_complete = (
+                    self.complete_usage
+                )
+
                 self._record_usage(usage)
+
+                # expose only newly observed valid usage
+                if self.complete_usage > previous_complete:
+
+                    self.last_usage = usage
 
     def summary(self) -> dict:
 
@@ -473,7 +485,52 @@ def result_summary(
         ),
     }
 
+def multi_agent_summary(result):
+    """Return safe orchestration metadata without raw evidence."""
 
+    return {
+        "proposal_attempts": [
+            {
+                "attempt": item.attempt,
+
+                "workflow_id": (
+                    str(item.workflow_id)
+                    if item.workflow_id is not None
+                    else None
+                ),
+
+                "status": item.status.value,
+
+                "dispatch_order": list(
+                    item.dispatch_order
+                ),
+
+                "message_count": (
+                    item.message_count
+                ),
+
+                "artifact_count": (
+                    item.artifact_count
+                ),
+            }
+
+            for item in result.proposal_attempts
+        ],
+
+        "review_rejections": (
+            result.review_rejections
+        ),
+
+        "budget_denials": (
+            result.budget_denials
+        ),
+
+        "tester_status": (
+            result.tester_status
+        ),
+
+        "role_usage": result.usage,
+    }
 def emit_summary(
     payload,
     *,
@@ -493,6 +550,15 @@ def emit_summary(
         return
 
     print("\n=== Repair Summary ===")
+    print(
+        "Strategy:",
+        payload.get("strategy", "single"),
+    )
+
+    print(
+        "Maximum model calls:",
+        payload.get("model_call_limit"),
+    )
 
     print(
         "Run:",
@@ -589,6 +655,19 @@ def emit_summary(
         "Elapsed seconds:",
         payload["elapsed_seconds"],
     )
+    if payload.get("multi_agent") is not None:
+
+        print(
+            "\n=== Multi-Agent Orchestration ==="
+        )
+
+        print(
+            json.dumps(
+                payload["multi_agent"],
+                indent=2,
+                ensure_ascii=True,
+            )
+        )
 
 
 def main(
@@ -641,6 +720,29 @@ def main(
         ],
         default="structured",
     )
+    parser.add_argument(
+        "--strategy",
+        choices=[
+            "single",
+            "multi",
+        ],
+        default="single",
+        help=(
+            "Repair architecture "
+           "(default: single)"
+        ),
+    )
+
+    parser.add_argument(
+        "--max-model-calls",
+        type=int,
+        choices=range(1, 17),
+        default=None,
+        help=(
+            "Shared model call limit for multi-agent "
+            "repair (default: 3 * max_attempts + 1)"
+        ),
+    )
 
     parser.add_argument(
         "--json",
@@ -649,6 +751,22 @@ def main(
     )
 
     args = parser.parse_args(argv)
+
+    if args.strategy == "multi" and args.proposal_format != "structured":
+        parser.error("multi-agent repair requires structured proposals")
+
+    if args.strategy == "single" and args.max_model_calls is not None:
+        parser.error("--max-model-calls requires --strategy multi")
+
+    model_call_limit = (
+        args.max_attempts
+        if args.strategy == "single"
+        else (
+            args.max_model_calls
+            if args.max_model_calls is not None
+            else 3 * args.max_attempts + 1
+        )
+    )
 
     if (
         not args.task.strip()
@@ -732,17 +850,7 @@ def main(
         provider_factory
     )
 
-    if args.proposal_format == "structured":
-
-        proposer = StructuredModelPatchProposer(
-            provider
-        )
-
-    else:
-
-        proposer = ModelPatchProposer(
-            provider
-        )
+    multi_result = None
 
     print(
         "\n=== DevAgent Coding Repair ===",
@@ -774,6 +882,9 @@ def main(
         args.max_attempts,
         file=sys.stderr,
     )
+
+    print("Strategy:", args.strategy, file=sys.stderr)
+    print("Maximum model calls:", model_call_limit, file=sys.stderr)
 
     print(
         "\nThe task, allowed source code and bounded "
@@ -807,17 +918,36 @@ def main(
 
             return 1
 
-        loop = RepairLoop(
-            actions,
-            proposer,
-            human_reviewer,
-            editable_files=editable_files,
-            max_attempts=args.max_attempts,
-        )
+        if args.strategy == "multi":
+            from devagent.orchestration.coding_workflow import (
+                run_multi_agent_repair,
+            )
 
-        result = loop.run(
-            args.task
-        )
+            multi_result = run_multi_agent_repair(
+                actions=actions,
+                provider=provider,
+                human_reviewer=human_reviewer,
+                task=args.task,
+                editable_files=editable_files,
+                max_attempts=args.max_attempts,
+                max_model_calls=model_call_limit,
+            )
+            result = multi_result.repair
+        else:
+            proposer_type = (
+                StructuredModelPatchProposer
+                if args.proposal_format == "structured"
+                else ModelPatchProposer
+            )
+            proposer = proposer_type(provider)
+            loop = RepairLoop(
+                actions,
+                proposer,
+                human_reviewer,
+                editable_files=editable_files,
+                max_attempts=args.max_attempts,
+            )
+            result = loop.run(args.task)
 
     except KeyboardInterrupt:
 
@@ -852,6 +982,11 @@ def main(
         args.proposal_format,
         monotonic() - started,
     )
+
+    payload["strategy"] = args.strategy
+    payload["model_call_limit"] = model_call_limit
+    if multi_result is not None:
+        payload["multi_agent"] = multi_agent_summary(multi_result)
 
     emit_summary(
         payload,

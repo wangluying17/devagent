@@ -767,3 +767,34 @@ Parallel execution remains opt-in and requires trusted isolated
 executors. It does not provide process-level security isolation,
 automatic cancellation of active external operations, or a hard
 monetary spending limit.
+
+## Phase 6.10 — Coding Repair CLI
+
+`devagent repair` dispatches to the existing single-agent repair
+loop by default. `--strategy multi` selects the sequential coding
+workflow and requires structured source proposals. The CLI passes
+the user-supplied model call limit to the workflow's shared budget;
+when omitted, the limit is `3 * max_attempts + 1`. A call limit is
+not an API token or monetary spending cap.
+
+The multi-agent path reuses the existing approval gate, approved
+actions, Docker sandbox, and real test verification. Planner,
+coder, reviewer, and tester outputs remain untrusted; reviewer or
+tester opinions cannot approve writes or substitute for test
+results. User confirmation is required before repair starts and
+each sensitive action still requires human approval.
+
+CLI JSON summaries expose bounded proposal metadata and available
+per-role usage; they do not include raw role messages, prompts,
+source content, or tester notes. Missing usage remains unknown.
+
+The coding workflow is sequential and distinct from the optional
+read-only parallel scheduler. Multi-agent workflow recovery is not
+persistent; unsuccessful repair does not automatically roll back
+approved writes, and external calls cannot be forcibly cancelled.
+
+Across the original and follow-up six-task synthetic evaluation,
+both strategies have a verified repair for each task. The original
+approval denial is retained rather than replaced by the follow-up.
+Multi-agent execution incurred greater overhead and the results do
+not demonstrate an accuracy advantage.

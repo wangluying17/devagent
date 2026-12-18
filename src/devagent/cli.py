@@ -382,6 +382,11 @@ def main(
             "An extensible agent runtime "
             "for autonomous task execution."
         ),
+        epilog=(
+            "Commands: devagent repair --help (single-agent or "
+            "multi-agent coding repair); devagent state --help "
+            "(persistent execution state)."
+        ),
     )
 
     parser.add_argument(

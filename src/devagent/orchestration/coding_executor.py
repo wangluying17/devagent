@@ -161,23 +161,20 @@ class RoleMeter:
 
             return None
 
-        values = (
-            getattr(
-                current,
+        try:
+            names = (
                 "prompt_tokens",
-                None,
-            ),
-            getattr(
-                current,
                 "completion_tokens",
-                None,
-            ),
-            getattr(
-                current,
                 "total_tokens",
-                None,
-            ),
-        )
+            )
+            values = tuple(
+                current.get(name)
+                if isinstance(current, dict)
+                else getattr(current, name, None)
+                for name in names
+            )
+        except Exception:
+            return None
 
         if any(
             type(value) is not int
