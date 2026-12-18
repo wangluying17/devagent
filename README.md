@@ -361,6 +361,32 @@ Structured source proposals are used by default.
 The original unified diff proposal format remains
 available through `--proposal-format diff`.
 
+The default repair strategy is `single`. To use the
+multi-agent coding workflow with a shared model call limit:
+
+```bash
+devagent repair "Fix the addition bug" --workspace ./my-project --editable calculator.py --strategy multi --max-attempts 3 --max-model-calls 10 --json
+```
+
+The coding workflow coordinates planner, coder, reviewer and
+tester roles sequentially. This is distinct from the separate
+read-only parallel task scheduler. Workspace writes and test
+execution still require human approval; model review and tester
+analysis do not replace approval or real test results.
+
+The model call limit bounds shared provider calls, not API token
+usage or monetary cost. Multi-agent tasks do not currently support
+persistent recovery, automatic rollback or forced cancellation
+of external calls.
+
+In the small synthetic six-task comparison, both single-agent and
+multi-agent workflows have verified repairs for all six tasks
+across the original and follow-up experiments. The original
+approval denial remains recorded separately. Multi-agent
+coordination incurred greater overhead, and the results do not
+establish an accuracy advantage. See the
+[comparison report](docs/evaluation/multi-agent-benchmark.md).
+
 ### Coding Agent benchmark
 
 In the final six-task synthetic Python benchmark,

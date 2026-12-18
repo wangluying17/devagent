@@ -1,3 +1,28 @@
+## [0.6.0]
+
+### Added
+
+- Multi-agent role models, registry, task planning, dependency
+  graphs, sequential workflows, bounded messages and artifacts.
+- Sequential planner, coder, reviewer and tester collaboration
+  integrated with the approval-gated coding repair workflow.
+- Optional bounded parallel scheduling for isolated read-only
+  tasks and a shared model call budget.
+- `devagent repair --strategy multi` with bounded model calls,
+  human approval and structured execution summaries.
+- Six-task synthetic comparison of single-agent and multi-agent
+  repair, including a separately recorded follow-up experiment.
+
+### Limitations
+
+- Multi-agent coding repair remains sequential; the parallel
+  scheduler is a separate read-only capability.
+- Model call budgets do not guarantee token or monetary limits.
+- Multi-agent workflow recovery is not persistent; automatic
+  rollback and forced cancellation of external calls are absent.
+- The synthetic results do not establish a multi-agent accuracy
+  advantage, and coordination has greater overhead.
+
 ## [0.5.0]
 
 ### Added
