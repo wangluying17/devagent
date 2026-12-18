@@ -742,3 +742,28 @@ This phase does not provide general-purpose
 tool-using agent execution, enforceable global
 monetary budgets, persistent workflow recovery,
 or parallel execution.
+
+## Phase 6.8 — Parallel Execution and Global Budget
+
+The orchestration layer supports:
+
+- dependency-aware parallel scheduling
+- bounded thread pool execution
+- isolated read-only task executors
+- shared thread-safe model call budgets
+- deterministic coordinator-side result publication
+- dependency failure propagation
+- bounded evidence exchange
+- termination of new scheduling after uncertain outcomes
+
+The existing sequential coding repair workflow remains unchanged
+in its approval and workspace mutation behavior.
+
+The global budget limits model call attempts routed through the
+budget-aware RoleMeter. Failed provider calls consume their
+reserved budget.
+
+Parallel execution remains opt-in and requires trusted isolated
+executors. It does not provide process-level security isolation,
+automatic cancellation of active external operations, or a hard
+monetary spending limit.

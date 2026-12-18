@@ -1,6 +1,6 @@
 
 """Multi-agent proposal adapter for the coding repair loop."""
-
+from devagent.orchestration.budget import ModelCallBudget
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -410,10 +410,28 @@ def run_multi_agent_repair(
     task: str,
     editable_files: tuple[str, ...],
     max_attempts: int = 3,
+    max_model_calls: int | None = None,
 ) -> MultiAgentRepairResult:
 
+    if (
+        type(max_attempts) is not int
+        or not 1 <= max_attempts <= 5
+    ):
+        raise ValueError(
+            "max_attempts must be between 1 and 5"
+        )
+
+    limit = (
+        max_model_calls
+        if max_model_calls is not None
+        else max_attempts * 3 + 1
+    )
+
+    budget = ModelCallBudget(limit)
+
     meter = RoleMeter(
-        provider
+        provider,
+        budget=budget,
     )
 
     proposer = MultiAgentPatchProposer(
@@ -436,6 +454,11 @@ def run_multi_agent_repair(
         result,
     )
 
+    usage = {
+        **meter.summary(),
+        "budget": budget.summary(),
+    }
+
     return MultiAgentRepairResult(
         repair=result,
         proposal_attempts=tuple(
@@ -443,5 +466,5 @@ def run_multi_agent_repair(
         ),
         tester_status=tester_status,
         tester_note=tester_note,
-        usage=meter.summary(),
+        usage=usage,
     )

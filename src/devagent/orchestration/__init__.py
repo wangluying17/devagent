@@ -153,3 +153,19 @@ __all__ += [
     "run_multi_agent_repair",
 ]
 
+from devagent.orchestration.budget import (
+    ModelCallBudget,
+    ModelCallBudgetExceeded,
+)
+
+from devagent.orchestration.parallel import (
+    ParallelWorkflowEngine,
+    ParallelWorkflowResult,
+)
+
+__all__ += [
+    "ModelCallBudget",
+    "ModelCallBudgetExceeded",
+    "ParallelWorkflowEngine",
+    "ParallelWorkflowResult",
+]

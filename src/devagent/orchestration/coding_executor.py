@@ -1,6 +1,6 @@
 
 """Model-backed coding role execution."""
-
+from devagent.orchestration.budget import ModelCallBudget
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 import json
@@ -139,11 +139,17 @@ class RoleCall:
 class RoleMeter:
     """Record model invocation and optional usage by role."""
 
-    def __init__(self, provider):
-
-        self.provider = provider
-
-        self.calls: list[RoleCall] = []
+    def __init__(
+        self,
+        provider,
+        *,
+        budget: ModelCallBudget | None = None,
+    ):
+    
+            self.provider = provider
+            self.budget = budget
+    
+            self.calls: list[RoleCall] = []
 
     @staticmethod
     def _usage(previous, current):
@@ -200,6 +206,8 @@ class RoleMeter:
             "last_usage",
             None,
         )
+        if self.budget is not None:
+            self.budget.reserve()
 
         try:
 
