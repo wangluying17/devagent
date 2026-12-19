@@ -28,6 +28,11 @@ dev = [
 semantic = [
     "sentence-transformers==6.3.0"
 ]
+service = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.32,<1",
+    "httpx>=0.27,<1"
+]
 
 [project.scripts]
 devagent = "devagent.cli:main"
