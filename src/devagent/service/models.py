@@ -33,6 +33,10 @@ class TaskEventType(str, Enum):
     TASK_COMPLETED = "task_completed"
     TASK_FAILED = "task_failed"
     TASK_INTERRUPTED = "task_interrupted"
+    APPROVAL_REQUESTED = "approval_requested"
+    APPROVAL_RESOLVED = "approval_resolved"
+    APPROVAL_CONSUMED = "approval_consumed"
+    TASK_RESUMED = "task_resumed"
 
 
 EVENT_STATUS = {
@@ -54,6 +58,9 @@ DiagnosticCode = Literal[
 class EventMetadata(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     diagnostic_code: DiagnosticCode | None = None
+    approval_id: UUID | None = None
+    operation: Literal["apply_patch", "run_tests"] | None = None
+    approval_state: Literal["pending", "approved", "denied", "expired", "cancelled", "consumed"] | None = None
 
 
 class TaskEvent(BaseModel):
@@ -67,7 +74,13 @@ class TaskEvent(BaseModel):
 
     @model_validator(mode="after")
     def validate_event(self):
-        if EVENT_STATUS[self.event_type] != self.status:
+        allowed = {
+            TaskEventType.APPROVAL_REQUESTED: {TaskStatus.WAITING_APPROVAL},
+            TaskEventType.APPROVAL_RESOLVED: {TaskStatus.WAITING_APPROVAL, TaskStatus.CANCELLATION_REQUESTED},
+            TaskEventType.APPROVAL_CONSUMED: {TaskStatus.WAITING_APPROVAL},
+            TaskEventType.TASK_RESUMED: {TaskStatus.RUNNING},
+        }
+        if self.status not in allowed.get(self.event_type, {EVENT_STATUS.get(self.event_type)}):
             raise ValueError("event type does not match task status")
         if self.timestamp.utcoffset() != timedelta(0):
             raise ValueError("event timestamp must be UTC")

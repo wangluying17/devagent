@@ -3,8 +3,10 @@
 import asyncio
 from pathlib import Path
 from threading import Event
+from time import monotonic
 from uuid import UUID
 
+from .approvals import ApprovalConflict, ApprovalState
 from .executor import ExecutionOutcome, TaskExecutor
 from .models import TaskCreate, TaskStatus, TaskSummary
 from .registry import TaskRegistry
@@ -26,17 +28,73 @@ class TaskConflictError(RuntimeError):
     """The task is already terminal."""
 
 
+class _ApprovalCoordinator:
+    """Bridge a blocking executor and the registry's atomic approval methods."""
+
+    def __init__(self, registry: TaskRegistry, timeout: int):
+        self.registry = registry
+        self.timeout = timeout
+
+    def request(self, task_id, operation, digest, preview, cancellation: Event):
+        try:
+            ticket = self.registry.request_approval(
+                task_id, operation, digest, preview, self.timeout,
+            )
+        except ApprovalConflict:
+            current = self.registry.get(task_id)
+            if current is not None and current.status is TaskStatus.CANCELLATION_REQUESTED:
+                return ApprovalState.CANCELLED
+            raise
+        approval_id = ticket.view.approval_id
+        wakeup = self.registry.approval_event(task_id, approval_id)
+        while True:
+            if cancellation.is_set():
+                return ApprovalState.CANCELLED
+            view = self.registry.get_approval(task_id, approval_id)
+            if view is None:
+                raise RuntimeError("approval unavailable")
+            if view.state is ApprovalState.APPROVED:
+                try:
+                    view = self.registry.consume_approval(task_id, approval_id, digest)
+                except ApprovalConflict:
+                    current = self.registry.get(task_id)
+                    if current is not None and current.status is TaskStatus.CANCELLATION_REQUESTED:
+                        return ApprovalState.CANCELLED
+                    raise
+            if view.state is ApprovalState.PENDING:
+                remaining = ticket.deadline - monotonic()
+                if remaining <= 0:
+                    view = self.registry.expire_approval(task_id, approval_id)
+                else:
+                    wakeup.wait(min(remaining, 0.1))
+                    continue
+            if view.state is ApprovalState.CANCELLED:
+                return ApprovalState.CANCELLED
+            self.registry.resume_after_approval(task_id, approval_id)
+            # A consumed grant has been delivered even if cancellation won the
+            # race immediately afterwards; the executor checks cancellation.
+            if view.state is ApprovalState.CONSUMED:
+                return ApprovalState.CONSUMED
+            summary = self.registry.get(task_id)
+            if cancellation.is_set() or (summary is not None and summary.status is TaskStatus.CANCELLATION_REQUESTED):
+                return ApprovalState.CANCELLED
+            return view.state
+
+
 class TaskManager:
     def __init__(self, registry: TaskRegistry, executor: TaskExecutor | None, *,
-                 max_concurrency: int = 2, queue_capacity: int = 32):
+                 max_concurrency: int = 2, queue_capacity: int = 32, approval_timeout: int = 120):
         if type(max_concurrency) is not int or not 1 <= max_concurrency <= 32:
             raise ValueError("invalid concurrency")
         if type(queue_capacity) is not int or not 1 <= queue_capacity <= 1000:
             raise ValueError("invalid queue capacity")
+        if type(approval_timeout) is not int or not 1 <= approval_timeout <= 600:
+            raise ValueError("invalid approval timeout")
         self.registry = registry
         self.executor = executor
         self.max_concurrency = max_concurrency
         self.queue_capacity = queue_capacity
+        self._approval_coordinator = _ApprovalCoordinator(registry, approval_timeout)
         self._queue: asyncio.Queue[UUID | None] = asyncio.Queue(maxsize=queue_capacity)
         self._signals: dict[UUID, Event] = {}
         self._workers: list[asyncio.Task] = []
@@ -79,8 +137,8 @@ class TaskManager:
             if changed is not None:
                 return changed
             return await self.cancel(task_id)
-        if summary.status == TaskStatus.RUNNING:
-            changed = self.registry.transition(task_id, {TaskStatus.RUNNING}, TaskStatus.CANCELLATION_REQUESTED)
+        if summary.status in {TaskStatus.RUNNING, TaskStatus.WAITING_APPROVAL}:
+            changed = self.registry.transition(task_id, {summary.status}, TaskStatus.CANCELLATION_REQUESTED)
             if changed is not None:
                 signal = self._signals.get(task_id)
                 if signal is not None:
@@ -96,11 +154,20 @@ class TaskManager:
             record = self.registry.get_record(task_id)
             if record is None:
                 return ExecutionOutcome(TaskStatus.INTERRUPTED, "executor_exception")
-            result = self.executor.execute(record, signal)
+            approval_execute = getattr(self.executor, "execute_with_approval", None)
+            if callable(approval_execute):
+                result = approval_execute(record, signal, self._approval_coordinator)
+            else:
+                result = self.executor.execute(record, signal)
+            current = self.registry.get(task_id)
+            if current is not None and current.status is TaskStatus.WAITING_APPROVAL:
+                self.registry.abort_waiting(task_id)
+                return ExecutionOutcome(TaskStatus.INTERRUPTED, "invalid_outcome")
             if not isinstance(result, ExecutionOutcome):
                 return ExecutionOutcome(TaskStatus.INTERRUPTED, "invalid_outcome")
             return ExecutionOutcome(result.status, result.diagnostic_code)
         except BaseException:
+            self.registry.abort_waiting(task_id)
             return ExecutionOutcome(TaskStatus.INTERRUPTED, "executor_exception")
 
     async def _worker(self) -> None:
@@ -158,7 +225,8 @@ class TaskManager:
             finally:
                 self._queue.task_done()
         for task_id, signal in list(self._signals.items()):
-            self.registry.transition(task_id, {TaskStatus.RUNNING}, TaskStatus.CANCELLATION_REQUESTED)
+            self.registry.transition(task_id, {TaskStatus.RUNNING, TaskStatus.WAITING_APPROVAL},
+                                     TaskStatus.CANCELLATION_REQUESTED)
             signal.set()
         await self._queue.join()
         for _ in self._workers:

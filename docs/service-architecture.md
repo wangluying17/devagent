@@ -188,8 +188,8 @@ The default history limit is 128 events per task, the default connection
 limit is 16, and the default heartbeat interval is 10 seconds. A response
 asks proxies not to buffer, but individual proxies may ignore that header.
 
-Only service task lifecycle events are currently available. Model calls,
-tokens, approvals, tools and coding runtime events are not synthesized;
+Service lifecycle and simulated approval events are available. Model
+calls, tokens, tools and coding runtime events are not synthesized;
 their integration remains future work. Event history is in memory and
 does not survive process restart or provide durable delivery.
 
@@ -214,6 +214,45 @@ An API approval decision must satisfy the existing runtime
 approval requirements before the operation is executed.
 
 Expired, duplicate, or mismatched approval decisions are rejected.
+
+### Phase 7.5: local simulated approval
+
+Trusted internal executors can request a bounded approval preview. The
+registry atomically coordinates the task, approval and event history:
+requesting approval moves a running task to `waiting_approval`; a worker
+remains occupied until a decision, cancellation or deadline. A decision
+is bound to the task, approval ID and operation digest. A pending ticket
+can be approved, denied, expired or cancelled. An approved ticket can be
+consumed once, or expire or be cancelled before consumption. Consumed
+means the service delivered that decision once; it does not prove that a
+write or test occurred.
+
+Expiration is checked using a monotonic deadline, including between
+approval and consumption. Cancelling or shutting down while approval is
+pending invalidates any unconsumed decision and wakes the worker. The
+service cannot undo an operation that has already occurred.
+
+`GET /api/v1/tasks/{task_id}/approvals` lists approval records, and
+`GET /api/v1/tasks/{task_id}/approvals/{approval_id}` returns the complete
+bounded operation preview for review. `POST` to the latter endpoint
+accepts a JSON decision and matching operation digest. Unknown IDs return
+404; mismatched, repeated, expired, cancelled or consumed decisions return
+409; invalid payloads return 422. Mutating requests with an untrusted
+Origin are rejected. Approval creation is internal only.
+
+The simulated executor requests separate synthetic `apply_patch` and
+`run_tests` approvals, and neither edits files nor runs tests. Its
+`completed` status is not a verified repair. `approval_requested`,
+`approval_resolved`, `approval_consumed` and `task_resumed` SSE events
+contain only safe identifiers and state, not the full preview. Preview
+details are retrieved separately through the approval API.
+
+`create_approval_demo_app()` explicitly enables this simulation; the
+ordinary factory remains disabled unless an executor is injected.
+Approval records and events are in memory and not recoverable after a
+restart. This local simulation does not authorize real runtime actions:
+real integration must enforce the core ApprovalGate and add appropriate
+access control and explicit user authorization.
 
 ## 10. Security
 

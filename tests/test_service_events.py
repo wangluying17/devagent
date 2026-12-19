@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from devagent.service.api import create_app
+from devagent.service.approvals import ApprovalDecision, ApprovalOperation
 from devagent.service.events import EventStream, EventStreamingResponse
 from devagent.service.executor import ExecutionOutcome, SimulatedTaskExecutor
 from devagent.service.models import EventMetadata, TaskCreate, TaskEvent, TaskEventType, TaskStatus
@@ -341,3 +342,26 @@ def test_disconnecting_stream_does_not_cancel_real_running_task(workspace):
                 sleep(0.005)
         finally:
             release.set()
+
+
+def test_approval_events_are_ordered_and_never_include_preview(workspace, task_request):
+    registry = TaskRegistry()
+    task_id = create(registry, workspace, task_request)
+    advance(registry, task_id, TaskStatus.PENDING, TaskStatus.RUNNING)
+    preview = "sensitive synthetic patch preview"
+    ticket = registry.request_approval(task_id, ApprovalOperation.APPLY_PATCH, "a" * 64, preview, 5)
+    approval_id = ticket.view.approval_id
+    registry.resolve_approval(task_id, approval_id,
+        ApprovalDecision(decision="approve", operation_digest="a" * 64))
+    registry.consume_approval(task_id, approval_id, "a" * 64)
+    registry.resume_after_approval(task_id, approval_id)
+    advance(registry, task_id, TaskStatus.RUNNING, TaskStatus.COMPLETED)
+    events = registry.events_after(task_id).events
+    assert [event.sequence for event in events] == list(range(1, 8))
+    assert [event.event_type.value for event in events] == [
+        "task_created", "task_started", "approval_requested", "approval_resolved",
+        "approval_consumed", "task_resumed", "task_completed",
+    ]
+    assert [events[i].metadata.approval_state for i in (2, 3, 4)] == ["pending", "approved", "consumed"]
+    assert all(preview not in event.model_dump_json() for event in events)
+    assert all(str(workspace) not in event.model_dump_json() for event in events)

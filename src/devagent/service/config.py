@@ -22,6 +22,8 @@ class ServiceConfig:
     event_history_capacity: int = 128
     max_event_connections: int = 16
     heartbeat_interval: float = 10.0
+    approval_timeout: int = 120
+    approval_history_capacity: int = 16
 
     def __post_init__(self):
 
@@ -60,6 +62,10 @@ class ServiceConfig:
                 or not math.isfinite(self.heartbeat_interval)
                 or not 0 < self.heartbeat_interval <= 300):
             raise ValueError("invalid heartbeat interval")
+        if type(self.approval_timeout) is not int or not 1 <= self.approval_timeout <= 600:
+            raise ValueError("invalid approval timeout")
+        if type(self.approval_history_capacity) is not int or not 1 <= self.approval_history_capacity <= 1000:
+            raise ValueError("invalid approval capacity")
 
         object.__setattr__(
             self,
@@ -69,7 +75,8 @@ class ServiceConfig:
 
     @classmethod
     def from_env(cls, *, max_tasks=128, max_concurrency=2, queue_capacity=32,
-                 event_history_capacity=128, max_event_connections=16, heartbeat_interval=10.0):
+                 event_history_capacity=128, max_event_connections=16, heartbeat_interval=10.0,
+                 approval_timeout=120, approval_history_capacity=16):
 
         root = os.environ.get(
             "DEVAGENT_WORKSPACE_ROOT"
@@ -83,7 +90,9 @@ class ServiceConfig:
         return cls(workspace_root=Path(root), max_tasks=max_tasks,
                    max_concurrency=max_concurrency, queue_capacity=queue_capacity,
                    event_history_capacity=event_history_capacity,
-                   max_event_connections=max_event_connections, heartbeat_interval=heartbeat_interval)
+                   max_event_connections=max_event_connections, heartbeat_interval=heartbeat_interval,
+                   approval_timeout=approval_timeout,
+                   approval_history_capacity=approval_history_capacity)
 
     def resolve_workspace(
         self,

@@ -1,12 +1,13 @@
 from uuid import uuid4
-from threading import Event
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 from time import monotonic, sleep
 
 import pytest
 from fastapi.testclient import TestClient
 
-from devagent.service.api import create_app
-from devagent.service.executor import ExecutionOutcome, SimulatedTaskExecutor
+from devagent.service.api import create_app, create_approval_demo_app
+from devagent.service.executor import ExecutionOutcome, SimulatedTaskExecutor, SimulatedApprovalExecutor
 from devagent.service.models import TaskStatus
 
 
@@ -452,3 +453,142 @@ def test_queue_capacity_and_cancellation_contract(workspace, payload):
             assert len(calls) == 1
         finally:
             release.set()
+
+
+def wait_for_pending_approval(client, task_id, *, exclude=(), timeout=5):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        response = client.get(f"/api/v1/tasks/{task_id}/approvals")
+        assert response.status_code == 200
+        for item in response.json():
+            if item["state"] == "pending" and item["approval_id"] not in exclude:
+                return item
+        sleep(0.01)
+    pytest.fail("approval did not become pending")
+
+
+def test_simulated_two_approval_flow_and_safe_events(workspace, payload):
+    original = (workspace / "calculator.py").read_bytes()
+    app = create_app(workspace, executor=SimulatedApprovalExecutor())
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post("/api/v1/tasks", json=payload)
+        assert response.status_code == 201
+        task_id = response.json()["task_id"]
+        first = wait_for_pending_approval(client, task_id)
+        assert client.get(f"/api/v1/tasks/{task_id}").json()["status"] == "waiting_approval"
+        assert first["operation"] == "apply_patch"
+        first_url = f"/api/v1/tasks/{task_id}/approvals/{first['approval_id']}"
+        detail = client.get(first_url)
+        assert detail.status_code == 200 and detail.json()["preview"] == first["preview"]
+        assert str(workspace) not in detail.text
+        assert client.post(first_url, json={"decision": "approve", "operation_digest": first["operation_digest"]}).status_code == 200
+        second = wait_for_pending_approval(client, task_id, exclude={first["approval_id"]})
+        assert second["operation"] == "run_tests"
+        assert second["operation_digest"] != first["operation_digest"]
+        second_url = f"/api/v1/tasks/{task_id}/approvals/{second['approval_id']}"
+        assert client.post(second_url, json={"decision": "approve", "operation_digest": second["operation_digest"]}).status_code == 200
+        summary = wait_for_status(client, task_id, "completed")
+        assert summary["result_status"] == "completed"
+        assert client.post(first_url, json={"decision": "approve", "operation_digest": first["operation_digest"]}).status_code == 409
+        stream = client.get(f"/api/v1/tasks/{task_id}/events")
+        assert stream.status_code == 200
+        text = stream.text
+        types = [line.removeprefix("event: ") for line in text.splitlines() if line.startswith("event: ")]
+        assert types == ["task_created", "task_started", "approval_requested", "approval_resolved",
+                         "approval_consumed", "task_resumed", "approval_requested", "approval_resolved",
+                         "approval_consumed", "task_resumed", "task_completed"]
+        assert first["preview"] not in text and second["preview"] not in text
+        assert payload["task"] not in text and str(workspace) not in text
+    assert (workspace / "calculator.py").read_bytes() == original
+
+
+def test_approval_api_validation_denial_and_origin(workspace, payload):
+    app = create_app(workspace, executor=SimulatedApprovalExecutor())
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.post("/api/v1/tasks", json=payload,
+                           headers={"Origin": "http://attacker.example"}).status_code == 403
+        task_id = client.post("/api/v1/tasks", json=payload).json()["task_id"]
+        first = wait_for_pending_approval(client, task_id)
+        url = f"/api/v1/tasks/{task_id}/approvals/{first['approval_id']}"
+        other_id = client.post("/api/v1/tasks", json=payload).json()["task_id"]
+        other = wait_for_pending_approval(client, other_id)
+        wrong_task_url = f"/api/v1/tasks/{other_id}/approvals/{first['approval_id']}"
+        assert client.get(wrong_task_url).status_code == 404
+        assert client.post(wrong_task_url, json={"decision": "approve", "operation_digest": first["operation_digest"]}).status_code == 404
+        assert other["operation_digest"] != first["operation_digest"]
+        assert client.post(f"/api/v1/tasks/{other_id}/cancel").status_code == 200
+        wait_for_status(client, other_id, "cancelled")
+        assert client.get(f"/api/v1/tasks/{uuid4()}/approvals/{first['approval_id']}").status_code == 404
+        assert client.get(f"/api/v1/tasks/{task_id}/approvals/{uuid4()}").status_code == 404
+        assert client.post(url, json={"decision": "approve", "operation_digest": "f" * 64}).status_code == 409
+        assert client.post(url, json={"decision": "approve", "operation_digest": "short"}).status_code == 422
+        assert client.post(url, content='{"decision":"approve"}',
+                           headers={"Content-Type": "text/plain"}).status_code in {415, 422}
+        decision = {"decision": "deny", "operation_digest": first["operation_digest"]}
+        assert client.post(url, json=decision, headers={"Origin": "http://attacker.example"}).status_code == 403
+        assert client.post(f"/api/v1/tasks/{task_id}/cancel", headers={"Origin": "http://localhost:9999"}).status_code == 403
+        assert client.get(url).json()["state"] == "pending"
+        assert client.post(url, json=decision, headers={"Origin": "http://localhost"}).status_code == 200
+        assert client.post(url, json=decision).status_code == 409
+        wait_for_status(client, task_id, "failed")
+
+
+def test_approval_concurrent_decisions_only_one_wins(workspace, payload):
+    app = create_app(workspace, executor=SimulatedApprovalExecutor())
+    with TestClient(app, base_url="http://localhost") as client:
+        task_id = client.post("/api/v1/tasks", json=payload).json()["task_id"]
+        first = wait_for_pending_approval(client, task_id)
+        url = f"/api/v1/tasks/{task_id}/approvals/{first['approval_id']}"
+        barrier = Barrier(2)
+        def decide():
+            barrier.wait(timeout=3)
+            return client.post(url, json={"decision": "approve", "operation_digest": first["operation_digest"]}).status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(decide) for _ in range(2)]
+            assert sorted(f.result(timeout=5) for f in results) == [200, 409]
+        wait_for_pending_approval(client, task_id, exclude={first["approval_id"]})
+        assert client.post(f"/api/v1/tasks/{task_id}/cancel").status_code == 200
+        wait_for_status(client, task_id, "cancelled")
+
+
+def test_approval_timeout_and_waiting_cancellation(workspace, payload):
+    app = create_app(workspace, executor=SimulatedApprovalExecutor(), approval_timeout=1)
+    with TestClient(app, base_url="http://localhost") as client:
+        task_id = client.post("/api/v1/tasks", json=payload).json()["task_id"]
+        approval = wait_for_pending_approval(client, task_id)
+        wait_for_status(client, task_id, "failed")
+        url = f"/api/v1/tasks/{task_id}/approvals/{approval['approval_id']}"
+        assert client.get(url).json()["state"] == "expired"
+        assert client.post(url, json={"decision": "approve", "operation_digest": approval["operation_digest"]}).status_code == 409
+
+        other_id = client.post("/api/v1/tasks", json=payload).json()["task_id"]
+        other = wait_for_pending_approval(client, other_id)
+        cancelled = client.post(f"/api/v1/tasks/{other_id}/cancel")
+        assert cancelled.status_code == 200 and cancelled.json()["status"] == "cancellation_requested"
+        wait_for_status(client, other_id, "cancelled")
+        other_url = f"/api/v1/tasks/{other_id}/approvals/{other['approval_id']}"
+        assert client.get(other_url).json()["state"] == "cancelled"
+        assert client.post(other_url, json={"decision": "approve", "operation_digest": other["operation_digest"]}).status_code == 409
+
+
+def test_shutdown_wakes_approval_wait_and_invalidates_ticket(workspace, payload):
+    from uuid import UUID
+
+    app = create_app(workspace, executor=SimulatedApprovalExecutor(), approval_timeout=1)
+    with TestClient(app, base_url="http://localhost") as client:
+        task_id = client.post("/api/v1/tasks", json=payload).json()["task_id"]
+        approval = wait_for_pending_approval(client, task_id)
+    registry = app.state.task_manager.registry
+    assert registry.get(UUID(task_id)).status is TaskStatus.CANCELLED
+    assert registry.get_approval(UUID(task_id), UUID(approval["approval_id"])).state.value == "cancelled"
+
+
+def test_demo_factory_enables_only_simulated_approvals(workspace, payload, monkeypatch):
+    monkeypatch.setenv("DEVAGENT_WORKSPACE_ROOT", str(workspace))
+    app = create_approval_demo_app()
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.get("/health").json()["execution_mode"] == "simulated"
+        task_id = client.post("/api/v1/tasks", json=payload).json()["task_id"]
+        wait_for_pending_approval(client, task_id)
+        assert client.post(f"/api/v1/tasks/{task_id}/cancel").status_code == 200
+        wait_for_status(client, task_id, "cancelled")

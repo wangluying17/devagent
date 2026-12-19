@@ -1,16 +1,20 @@
 import asyncio
 import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
-from devagent.service.executor import ExecutionOutcome, SimulatedTaskExecutor
+from devagent.service.executor import ExecutionOutcome, SimulatedTaskExecutor, SimulatedApprovalExecutor
+from devagent.service.approvals import ApprovalConflict, ApprovalDecision, ApprovalOperation, ApprovalState
 from devagent.service.manager import (
     TaskConflictError,
     TaskManager,
     TaskNotFoundError,
     TaskQueueFullError,
+    _ApprovalCoordinator,
 )
 from devagent.service.models import TaskCreate, TaskStatus
 from devagent.service.registry import TaskRegistry
@@ -356,4 +360,204 @@ def test_submit_and_shutdown_do_not_leave_pending_tasks(tmp_path):
         assert results[1] is None
         assert all(item.status not in {TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.CANCELLATION_REQUESTED}
                    for item in registry.list_tasks())
+    run(scenario())
+
+
+def test_approved_ticket_expiry_is_committed_before_consumption(tmp_path, monkeypatch):
+    tick = [100.0]
+    monkeypatch.setattr("devagent.service.registry.monotonic", lambda: tick[0])
+    registry = TaskRegistry()
+    task_id = registry.create(request(), tmp_path, ("sample.py",)).task_id
+    registry.transition(task_id, {TaskStatus.PENDING}, TaskStatus.RUNNING)
+    ticket = registry.request_approval(task_id, ApprovalOperation.APPLY_PATCH, "a" * 64, "synthetic preview", 5)
+    approval_id = ticket.view.approval_id
+    decision = ApprovalDecision(decision="approve", operation_digest="a" * 64)
+    assert registry.resolve_approval(task_id, approval_id, decision).state is ApprovalState.APPROVED
+    tick[0] = 105.0
+    assert registry.consume_approval(task_id, approval_id, "a" * 64).state is ApprovalState.EXPIRED
+    assert registry.get_approval(task_id, approval_id).state is ApprovalState.EXPIRED
+    events = registry.events_after(task_id).events
+    assert [(e.event_type.value, e.metadata.approval_state) for e in events[-2:]] == [
+        ("approval_resolved", "approved"), ("approval_resolved", "expired")
+    ]
+    assert registry.resume_after_approval(task_id, approval_id).status is TaskStatus.RUNNING
+    with pytest.raises(ApprovalConflict):
+        registry.consume_approval(task_id, approval_id, "a" * 64)
+
+
+def test_resolve_after_expiration_persists_event(tmp_path, monkeypatch):
+    tick = [100.0]
+    monkeypatch.setattr("devagent.service.registry.monotonic", lambda: tick[0])
+    registry = TaskRegistry()
+    task_id = registry.create(request(), tmp_path, ("sample.py",)).task_id
+    registry.transition(task_id, {TaskStatus.PENDING}, TaskStatus.RUNNING)
+    ticket = registry.request_approval(task_id, ApprovalOperation.RUN_TESTS, "b" * 64, "synthetic tests", 1)
+    tick[0] = 101.0
+    outcome = registry.resolve_approval(task_id, ticket.view.approval_id,
+        ApprovalDecision(decision="approve", operation_digest="b" * 64))
+    assert outcome.state is ApprovalState.EXPIRED
+    assert registry.get_approval(task_id, ticket.view.approval_id).state is ApprovalState.EXPIRED
+    assert registry.events_after(task_id).events[-1].metadata.approval_state == "expired"
+
+
+def test_approval_capacity_and_old_ticket_cannot_resume_new_request(tmp_path):
+    registry = TaskRegistry(approval_history_capacity=2)
+    task_id = registry.create(request(), tmp_path, ("sample.py",)).task_id
+    registry.transition(task_id, {TaskStatus.PENDING}, TaskStatus.RUNNING)
+    first = registry.request_approval(task_id, ApprovalOperation.APPLY_PATCH, "a" * 64, "first preview", 5)
+    with pytest.raises(ApprovalConflict):
+        registry.request_approval(task_id, ApprovalOperation.RUN_TESTS, "b" * 64, "second preview", 5)
+    registry.resolve_approval(task_id, first.view.approval_id,
+        ApprovalDecision(decision="approve", operation_digest="a" * 64))
+    assert registry.consume_approval(task_id, first.view.approval_id, "a" * 64).state is ApprovalState.CONSUMED
+    with pytest.raises(ApprovalConflict):
+        registry.consume_approval(task_id, first.view.approval_id, "a" * 64)
+    registry.resume_after_approval(task_id, first.view.approval_id)
+    second = registry.request_approval(task_id, ApprovalOperation.RUN_TESTS, "b" * 64, "second preview", 5)
+    with pytest.raises(ApprovalConflict):
+        registry.resume_after_approval(task_id, first.view.approval_id)
+    assert registry.get(task_id).status is TaskStatus.WAITING_APPROVAL
+    registry.resolve_approval(task_id, second.view.approval_id,
+        ApprovalDecision(decision="deny", operation_digest="b" * 64))
+    registry.resume_after_approval(task_id, second.view.approval_id)
+    with pytest.raises(ApprovalConflict):
+        registry.request_approval(task_id, ApprovalOperation.RUN_TESTS, "c" * 64, "third preview", 5)
+    assert len(registry.list_approvals(task_id)) == 2
+
+
+def test_approval_and_cancellation_race_cannot_consume_cancelled_ticket(tmp_path):
+    registry = TaskRegistry()
+    task_id = registry.create(request(), tmp_path, ("sample.py",)).task_id
+    registry.transition(task_id, {TaskStatus.PENDING}, TaskStatus.RUNNING)
+    ticket = registry.request_approval(task_id, ApprovalOperation.APPLY_PATCH, "a" * 64, "synthetic preview", 5)
+    barrier = threading.Barrier(2)
+    def approve():
+        barrier.wait(timeout=3)
+        try:
+            return registry.resolve_approval(task_id, ticket.view.approval_id,
+                ApprovalDecision(decision="approve", operation_digest="a" * 64))
+        except ApprovalConflict:
+            return None
+    def cancel():
+        barrier.wait(timeout=3)
+        return registry.transition(task_id, {TaskStatus.WAITING_APPROVAL}, TaskStatus.CANCELLATION_REQUESTED)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(approve), pool.submit(cancel)]
+        for future in futures:
+            future.result(timeout=5)
+    assert registry.get(task_id).status is TaskStatus.CANCELLATION_REQUESTED
+    assert registry.get_approval(task_id, ticket.view.approval_id).state is ApprovalState.CANCELLED
+    with pytest.raises(ApprovalConflict):
+        registry.consume_approval(task_id, ticket.view.approval_id, "a" * 64)
+
+
+def test_oversized_preview_does_not_create_partial_approval(tmp_path):
+    registry = TaskRegistry()
+    task_id = registry.create(request(), tmp_path, ("sample.py",)).task_id
+    registry.transition(task_id, {TaskStatus.PENDING}, TaskStatus.RUNNING)
+    before = registry.events_after(task_id)
+    with pytest.raises(ValidationError):
+        registry.request_approval(task_id, ApprovalOperation.APPLY_PATCH, "a" * 64, "x" * 8193, 5)
+    assert registry.list_approvals(task_id) == ()
+    assert registry.get(task_id).status is TaskStatus.RUNNING
+    assert registry.events_after(task_id) == before
+
+
+def test_consumed_approval_delivered_when_cancellation_races_resume(tmp_path, monkeypatch):
+    registry = TaskRegistry()
+    task_id = registry.create(request(), tmp_path, ("sample.py",)).task_id
+    registry.transition(task_id, {TaskStatus.PENDING}, TaskStatus.RUNNING)
+    coordinator = _ApprovalCoordinator(registry, 5)
+    cancellation = threading.Event()
+    requested = threading.Event()
+    actual_request = registry.request_approval
+    actual_resume = registry.resume_after_approval
+
+    def request_and_signal(*args):
+        ticket = actual_request(*args)
+        requested.set()
+        return ticket
+
+    def cancel_before_resume(task, approval):
+        registry.transition(task, {TaskStatus.WAITING_APPROVAL}, TaskStatus.CANCELLATION_REQUESTED)
+        cancellation.set()
+        return actual_resume(task, approval)
+
+    monkeypatch.setattr(registry, "request_approval", request_and_signal)
+    monkeypatch.setattr(registry, "resume_after_approval", cancel_before_resume)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(coordinator.request, task_id, ApprovalOperation.APPLY_PATCH,
+                             "a" * 64, "synthetic preview", cancellation)
+        assert requested.wait(3)
+        approval = registry.list_approvals(task_id)[0]
+        registry.resolve_approval(task_id, approval.approval_id,
+            ApprovalDecision(decision="approve", operation_digest="a" * 64))
+        assert future.result(timeout=5) is ApprovalState.CONSUMED
+    assert registry.get_approval(task_id, approval.approval_id).state is ApprovalState.CONSUMED
+    assert registry.get(task_id).status is TaskStatus.CANCELLATION_REQUESTED
+
+
+def test_executor_ending_with_pending_approval_is_interrupted(tmp_path):
+    class InvalidExecutor:
+        def execute_with_approval(self, record, cancellation, coordinator):
+            coordinator.registry.request_approval(record.summary.task_id, ApprovalOperation.APPLY_PATCH,
+                                                  "a" * 64, "synthetic preview", 5)
+            return ExecutionOutcome(TaskStatus.COMPLETED)
+
+    async def scenario():
+        registry = TaskRegistry()
+        manager = TaskManager(registry, InvalidExecutor())
+        await manager.start()
+        try:
+            task = await submit(manager, tmp_path)
+            await wait_status(manager, task.task_id, TaskStatus.INTERRUPTED)
+            assert registry.list_approvals(task.task_id)[0].state is ApprovalState.CANCELLED
+        finally:
+            await manager.shutdown()
+    run(scenario())
+
+
+def test_exception_after_cancellation_is_interrupted(tmp_path):
+    class Executor:
+        def __init__(self):
+            self.started = threading.Event()
+        def execute(self, record, cancellation):
+            self.started.set()
+            assert cancellation.wait(3)
+            raise RuntimeError("private exception")
+
+    async def scenario():
+        executor = Executor()
+        manager = TaskManager(TaskRegistry(), executor)
+        await manager.start()
+        try:
+            task = await submit(manager, tmp_path)
+            await wait_event(executor.started)
+            await manager.cancel(task.task_id)
+            result = await wait_status(manager, task.task_id, TaskStatus.INTERRUPTED)
+            assert "private exception" not in result.model_dump_json()
+        finally:
+            await manager.shutdown()
+    run(scenario())
+
+
+def test_waiting_approval_keeps_worker_slot(tmp_path):
+    async def scenario():
+        registry = TaskRegistry()
+        manager = TaskManager(registry, SimulatedApprovalExecutor(), max_concurrency=1)
+        await manager.start()
+        try:
+            first = await submit(manager, tmp_path)
+            await wait_status(manager, first.task_id, TaskStatus.WAITING_APPROVAL)
+            second = await submit(manager, tmp_path)
+            assert manager.get(second.task_id).status is TaskStatus.PENDING
+            ticket = registry.list_approvals(first.task_id)[0]
+            registry.resolve_approval(first.task_id, ticket.approval_id,
+                ApprovalDecision(decision="deny", operation_digest=ticket.operation_digest))
+            await wait_status(manager, first.task_id, TaskStatus.FAILED)
+            await wait_status(manager, second.task_id, TaskStatus.WAITING_APPROVAL)
+            await manager.cancel(second.task_id)
+            await wait_status(manager, second.task_id, TaskStatus.CANCELLED)
+        finally:
+            await manager.shutdown()
     run(scenario())

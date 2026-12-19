@@ -1,9 +1,12 @@
 """Safe blocking executor interface and a cooperative local simulation."""
 
 from dataclasses import dataclass
+import hashlib
+import json
 from threading import Event
 from typing import Protocol
 
+from .approvals import ApprovalOperation, ApprovalState
 from .models import TaskStatus
 from .registry import TaskRecord
 
@@ -46,5 +49,35 @@ class SimulatedTaskExecutor:
 
     def execute(self, record: TaskRecord, cancellation: Event) -> ExecutionOutcome:
         if cancellation.wait(self.duration):
+            return ExecutionOutcome(TaskStatus.CANCELLED, "cancelled_by_executor")
+        return ExecutionOutcome(TaskStatus.COMPLETED, "simulated")
+
+
+class SimulatedApprovalExecutor:
+    """Demonstrate two approvals without executing either operation."""
+
+    def execute(self, record: TaskRecord, cancellation: Event) -> ExecutionOutcome:
+        raise RuntimeError("approval coordinator is required")
+
+    def execute_with_approval(self, record: TaskRecord, cancellation: Event, coordinator) -> ExecutionOutcome:
+        operations = (
+            (ApprovalOperation.APPLY_PATCH, "Synthetic patch preview: no files will be modified."),
+            (ApprovalOperation.RUN_TESTS, "Synthetic test preview: no tests or commands will be run."),
+        )
+        for operation, preview in operations:
+            if cancellation.is_set():
+                return ExecutionOutcome(TaskStatus.CANCELLED, "cancelled_by_executor")
+            canonical = json.dumps(
+                {"task_id": str(record.summary.task_id), "workspace": str(record.workspace),
+                 "operation": operation.value, "preview": preview},
+                sort_keys=True, ensure_ascii=True, separators=(",", ":"),
+            ).encode("utf-8")
+            digest = hashlib.sha256(canonical).hexdigest()
+            decision = coordinator.request(record.summary.task_id, operation, digest, preview, cancellation)
+            if decision is ApprovalState.CANCELLED or cancellation.is_set():
+                return ExecutionOutcome(TaskStatus.CANCELLED, "cancelled_by_executor")
+            if decision is not ApprovalState.CONSUMED:
+                return ExecutionOutcome(TaskStatus.FAILED, "executor_failed")
+        if cancellation.is_set():
             return ExecutionOutcome(TaskStatus.CANCELLED, "cancelled_by_executor")
         return ExecutionOutcome(TaskStatus.COMPLETED, "simulated")
