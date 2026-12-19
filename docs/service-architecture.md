@@ -1,0 +1,221 @@
+# DevAgent Service Architecture
+
+## 1. Overview
+
+Phase 7 introduces a service and application layer for DevAgent.
+
+The existing runtime remains responsible for model execution,
+tool calling, context management, persistent state, coding repair,
+and multi-agent orchestration.
+
+The service layer exposes these capabilities through a controlled
+API without duplicating runtime logic.
+
+## 2. Design Goals
+
+- expose agent capabilities through REST APIs
+- support bounded background task execution
+- stream structured execution events
+- support human approval through service interfaces
+- provide task status and execution metrics
+- preserve existing CLI compatibility
+- reuse existing runtime components
+- provide a foundation for real-world agent applications
+
+## 3. Architecture
+
+The system consists of five layers:
+
+1. web application
+2. API service
+3. task management and approval coordination
+4. agent runtime
+5. storage and external providers
+
+The frontend communicates with the API service.
+
+The API service validates requests and delegates execution
+to a task manager.
+
+The task manager invokes existing DevAgent runtime components.
+
+The runtime continues to enforce its own execution limits,
+tool policies, and workspace restrictions.
+
+## 4. Proposed Package Structure
+
+The initial service package will contain:
+
+    src/devagent/service/
+        __init__.py
+        models.py
+        config.py
+        manager.py
+        executor.py
+        events.py
+        approvals.py
+        api.py
+
+The frontend will be introduced in a later phase.
+
+## 5. API Design
+
+The proposed API is versioned under /api/v1.
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| GET | /health | Service health |
+| POST | /api/v1/tasks | Create a task |
+| GET | /api/v1/tasks | List tasks |
+| GET | /api/v1/tasks/{task_id} | Inspect a task |
+| GET | /api/v1/tasks/{task_id}/events | Stream execution events |
+| POST | /api/v1/tasks/{task_id}/cancel | Request cancellation |
+| GET | /api/v1/tasks/{task_id}/approvals | List approval requests |
+| POST | /api/v1/tasks/{task_id}/approvals/{approval_id} | Resolve approval |
+
+These endpoints describe the target interface.
+They do not imply that all capabilities are implemented in Phase 7.1.
+
+## 6. Task Lifecycle
+
+A service task may occupy one of the following states:
+
+- pending
+- running
+- waiting_approval
+- cancellation_requested
+- completed
+- failed
+- cancelled
+- interrupted
+
+State transitions must be explicitly validated.
+
+Completed, failed, and cancelled tasks are terminal.
+
+A cancellation request does not prove that an external operation
+has stopped.
+
+A task must not be marked cancelled until the execution outcome
+supports that transition.
+
+## 7. Execution Management
+
+The initial service implementation uses a bounded task queue
+and a configurable execution concurrency limit.
+
+Blocking runtime and provider operations must not block
+the API event loop.
+
+Each execution receives an independent runtime context.
+
+Provider invocation budgets remain enforced by the runtime.
+
+The initial service supports a single service process.
+Distributed task execution is outside the initial scope.
+
+## 8. Event Streaming
+
+Server-Sent Events will expose structured execution updates.
+
+Proposed event categories include:
+
+- task_created
+- task_started
+- model_call_started
+- model_call_completed
+- tool_call_started
+- tool_call_completed
+- approval_requested
+- approval_resolved
+- task_completed
+- task_failed
+
+Events must use bounded, sanitized payloads.
+
+Raw prompts, credentials, private source content, and full
+tool responses must not be streamed by default.
+
+Event delivery must not be treated as proof of durable storage.
+
+## 9. Human Approval
+
+Write operations and sandboxed test execution continue to require
+explicit human approval.
+
+Approval requests must be associated with:
+
+- task identity
+- operation identity
+- operation digest
+- workspace identity
+- expiration time
+
+Approvals are single-use and operation-specific.
+
+The API must not automatically approve operations.
+
+An API approval decision must satisfy the existing runtime
+approval requirements before the operation is executed.
+
+Expired, duplicate, or mismatched approval decisions are rejected.
+
+## 10. Security
+
+The initial service is intended for trusted local use.
+
+The default listening address will be loopback only.
+
+Workspace access must be restricted to configured roots.
+
+The service must not expose arbitrary host filesystem access,
+arbitrary shell execution, or unrestricted model-controlled tools.
+
+Credentials remain outside task payloads and execution events.
+
+Externally exposed deployments require additional authentication,
+authorization, transport security, and isolation controls.
+
+## 11. Persistence
+
+Existing persistent runtime components should be reused where
+their execution contracts are compatible.
+
+Service task state and runtime execution state are separate concepts.
+
+A valid service task record does not automatically imply that
+the underlying agent execution is safely resumable.
+
+Uncertain external side effects must not be retried automatically.
+
+Initial in-memory service components must be documented as
+non-durable.
+
+## 12. Testing Strategy
+
+The service layer will be validated through:
+
+- request and response model tests
+- API contract tests
+- task lifecycle tests
+- concurrency limit tests
+- approval lifecycle tests
+- event streaming tests
+- cancellation and timeout tests
+- workspace isolation tests
+- existing runtime regression tests
+- Docker integration tests
+
+Ordinary CI must not require real model API credentials.
+
+## 13. Scope
+
+Phase 7 introduces the service and application layer.
+
+It does not replace existing runtime implementations.
+
+Distributed scheduling, automatic recovery of uncertain operations,
+multi-tenant isolation, and arbitrary browser automation
+are outside the initial implementation scope.
+
+These capabilities require separate design and validation.
