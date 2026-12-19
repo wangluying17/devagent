@@ -16,6 +16,8 @@ class ServiceConfig:
 
     workspace_root: Path
     max_tasks: int = 128
+    max_concurrency: int = 2
+    queue_capacity: int = 32
 
     def __post_init__(self):
 
@@ -40,6 +42,12 @@ class ServiceConfig:
         ):
             raise ValueError("invalid task capacity")
 
+        if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= 32:
+            raise ValueError("invalid concurrency limit")
+
+        if type(self.queue_capacity) is not int or not 1 <= self.queue_capacity <= 1000:
+            raise ValueError("invalid queue capacity")
+
         object.__setattr__(
             self,
             "workspace_root",
@@ -47,7 +55,7 @@ class ServiceConfig:
         )
 
     @classmethod
-    def from_env(cls):
+    def from_env(cls, *, max_tasks=128, max_concurrency=2, queue_capacity=32):
 
         root = os.environ.get(
             "DEVAGENT_WORKSPACE_ROOT"
@@ -58,7 +66,8 @@ class ServiceConfig:
                 "DEVAGENT_WORKSPACE_ROOT is required"
             )
 
-        return cls(workspace_root=Path(root))
+        return cls(workspace_root=Path(root), max_tasks=max_tasks,
+                   max_concurrency=max_concurrency, queue_capacity=queue_capacity)
 
     def resolve_workspace(
         self,

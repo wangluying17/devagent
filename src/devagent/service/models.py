@@ -1,11 +1,11 @@
 """Request and response models for agent service tasks."""
 
-from datetime import datetime
 from enum import Enum
 from typing import Literal
 from uuid import UUID
 
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -112,10 +112,18 @@ class TaskSummary(BaseModel):
     status: TaskStatus
     strategy: Literal["single", "multi"]
     model_call_limit: int
-    created_at: datetime
+    created_at: AwareDatetime
+    started_at: AwareDatetime | None = None
+    finished_at: AwareDatetime | None = None
+    result_status: Literal["completed", "failed", "cancelled", "interrupted"] | None = None
+    diagnostic_code: Literal[
+        "simulated", "executor_failed", "executor_exception", "invalid_outcome",
+        "cancelled_before_start", "cancelled_by_executor", "shutdown_cancelled",
+    ] | None = None
 
 
 class HealthResponse(BaseModel):
 
     status: str = "ok"
     execution_enabled: bool = False
+    execution_mode: Literal["disabled", "simulated"] = "disabled"

@@ -91,7 +91,7 @@ A service task may occupy one of the following states:
 
 State transitions must be explicitly validated.
 
-Completed, failed, and cancelled tasks are terminal.
+Completed, failed, cancelled, and interrupted tasks are terminal.
 
 A cancellation request does not prove that an external operation
 has stopped.
@@ -113,6 +113,50 @@ Provider invocation budgets remain enforced by the runtime.
 
 The initial service supports a single service process.
 Distributed task execution is outside the initial scope.
+
+### Phase 7.3: in-memory background execution
+
+The application factory keeps execution disabled unless an executor
+is explicitly injected. Disabled mode creates pending records only.
+The simulated executor is for local demonstrations and tests: it does
+not call a model, access source files, run tests, or perform code repair.
+Its completion is not a claim that a repair was verified. The health
+response distinguishes disabled and simulated execution modes.
+
+When enabled, a bounded in-memory queue feeds a fixed number of asyncio
+workers. Each worker claims a pending task atomically and runs the
+blocking executor in a thread, keeping the API event loop responsive.
+The default limits are two concurrent executions and 32 queued tasks.
+Submission coordinates queue capacity and record creation; full queues
+or a full task registry result in HTTP 503 without an orphaned record.
+An already-cancelled queued entry retains its queue slot until a worker
+dequeues and skips it.
+
+The supported transitions are `pending → running` or `pending →
+cancelled`, `running → completed | failed | interrupted |
+cancellation_requested`, and `cancellation_requested → cancelled |
+completed | failed | interrupted`. `waiting_approval` is reserved for a
+later phase and is not entered here. Terminal tasks are never restarted.
+
+`POST /api/v1/tasks/{task_id}/cancel` cancels pending tasks immediately.
+For running tasks, it records `cancellation_requested` before setting a
+per-task cooperative cancellation signal. Repeated requests are
+idempotent; cancelling a terminal task returns HTTP 409, and an unknown
+task returns HTTP 404. A running task becomes cancelled only when the
+executor confirms that outcome. If it completes normally in a race with
+cancellation, the completed result is retained. An unexpected executor
+exception is recorded as interrupted with a bounded diagnostic code,
+not raw exception text.
+
+Shutdown stops accepting new executions, cancels queued tasks, requests
+cooperative cancellation of running tasks and waits for workers to
+finish. Cancelling an asyncio coroutine does not prove that its underlying
+thread has stopped. The simulated executor is bounded and cooperative;
+future arbitrary blocking executors may not stop within a fixed time.
+The registry and queue are process-local and are lost on restart; they do
+not provide persistence, recovery, distributed scheduling or exactly-once
+external side effects. Real coding runtime integration is deferred to
+Phase 7.6.
 
 ## 8. Event Streaming
 

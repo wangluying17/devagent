@@ -1,9 +1,13 @@
 from uuid import uuid4
+from threading import Event
+from time import monotonic, sleep
 
 import pytest
 from fastapi.testclient import TestClient
 
 from devagent.service.api import create_app
+from devagent.service.executor import ExecutionOutcome, SimulatedTaskExecutor
+from devagent.service.models import TaskStatus
 
 
 @pytest.fixture
@@ -57,6 +61,7 @@ def test_health(client):
     assert response.json() == {
         "status": "ok",
         "execution_enabled": False,
+        "execution_mode": "disabled",
     }
 
 
@@ -118,6 +123,24 @@ def test_unknown_task(client):
     )
 
     assert response.status_code == 404
+
+    response = client.post(
+        f"/api/v1/tasks/{uuid4()}/cancel"
+    )
+
+    assert response.status_code == 404
+
+
+def test_disabled_task_can_be_cancelled(client, payload):
+    created = client.post("/api/v1/tasks", json=payload).json()
+    url = f"/api/v1/tasks/{created['task_id']}"
+
+    cancelled = client.post(f"{url}/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "cancelled"
+    assert cancelled.json()["finished_at"]
+    assert client.get(url).json()["status"] == "cancelled"
+    assert client.post(f"{url}/cancel").status_code == 409
 
 
 def test_invalid_task_id(client):
@@ -329,6 +352,22 @@ def test_untrusted_host(client):
     assert response.status_code == 400
 
 
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"max_concurrency": 0},
+        {"max_concurrency": 33},
+        {"max_concurrency": True},
+        {"queue_capacity": 0},
+        {"queue_capacity": 1001},
+        {"queue_capacity": True},
+    ],
+)
+def test_invalid_manager_configuration(workspace, settings):
+    with pytest.raises(ValueError):
+        create_app(workspace, **settings)
+
+
 def test_create_task_does_not_modify_source(
     client,
     workspace,
@@ -347,3 +386,69 @@ def test_create_task_does_not_modify_source(
     assert response.status_code == 201
 
     assert source.read_bytes() == original
+
+
+def wait_for_status(client, task_id, expected, timeout=5):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        summary = client.get(f"/api/v1/tasks/{task_id}").json()
+        if summary["status"] == expected:
+            return summary
+        sleep(0.01)
+    pytest.fail(f"task did not reach {expected}")
+
+
+def test_simulated_execution_reports_mode_and_preserves_workspace(workspace, payload):
+    original = (workspace / "calculator.py").read_bytes()
+    app = create_app(workspace, executor=SimulatedTaskExecutor())
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.get("/health").json() == {
+            "status": "ok", "execution_enabled": True, "execution_mode": "simulated"
+        }
+        response = client.post("/api/v1/tasks", json=payload)
+        assert response.status_code == 201
+        result = wait_for_status(client, response.json()["task_id"], "completed")
+        assert result["started_at"] and result["finished_at"]
+        assert "task" not in result and "workspace" not in result
+    assert (workspace / "calculator.py").read_bytes() == original
+
+
+def test_queue_capacity_and_cancellation_contract(workspace, payload):
+    started = Event()
+    release = Event()
+    calls = []
+
+    class BlockingExecutor:
+        def execute(self, record, cancellation):
+            calls.append(record.summary.task_id)
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("test timeout")
+            return ExecutionOutcome(
+                TaskStatus.CANCELLED if cancellation.is_set() else TaskStatus.COMPLETED
+            )
+
+    app = create_app(workspace, executor=BlockingExecutor(), max_concurrency=1, queue_capacity=1)
+    with TestClient(app, base_url="http://localhost") as client:
+        try:
+            first = client.post("/api/v1/tasks", json=payload)
+            assert first.status_code == 201 and started.wait(5)
+            first_id = first.json()["task_id"]
+            second = client.post("/api/v1/tasks", json=payload)
+            assert second.status_code == 201
+            second_id = second.json()["task_id"]
+            assert client.post("/api/v1/tasks", json=payload).status_code == 503
+            assert len(client.get("/api/v1/tasks").json()) == 2
+
+            assert client.post(f"/api/v1/tasks/{second_id}/cancel").json()["status"] == "cancelled"
+            requested = client.post(f"/api/v1/tasks/{first_id}/cancel")
+            assert requested.status_code == 200
+            assert requested.json()["status"] == "cancellation_requested"
+            assert client.post(f"/api/v1/tasks/{first_id}/cancel").json()["status"] == "cancellation_requested"
+            assert client.get(f"/api/v1/tasks/{first_id}").json()["status"] == "cancellation_requested"
+            release.set()
+            wait_for_status(client, first_id, "cancelled")
+            assert client.post(f"/api/v1/tasks/{first_id}/cancel").status_code == 409
+            assert len(calls) == 1
+        finally:
+            release.set()
