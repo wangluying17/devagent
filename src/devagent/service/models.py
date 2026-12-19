@@ -1,5 +1,6 @@
 """Request and response models for agent service tasks."""
 
+from datetime import timedelta
 from enum import Enum
 from typing import Literal
 from uuid import UUID
@@ -22,6 +23,55 @@ class TaskStatus(str, Enum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     INTERRUPTED = "interrupted"
+
+
+class TaskEventType(str, Enum):
+    TASK_CREATED = "task_created"
+    TASK_STARTED = "task_started"
+    TASK_CANCELLATION_REQUESTED = "task_cancellation_requested"
+    TASK_CANCELLED = "task_cancelled"
+    TASK_COMPLETED = "task_completed"
+    TASK_FAILED = "task_failed"
+    TASK_INTERRUPTED = "task_interrupted"
+
+
+EVENT_STATUS = {
+    TaskEventType.TASK_CREATED: TaskStatus.PENDING,
+    TaskEventType.TASK_STARTED: TaskStatus.RUNNING,
+    TaskEventType.TASK_CANCELLATION_REQUESTED: TaskStatus.CANCELLATION_REQUESTED,
+    TaskEventType.TASK_CANCELLED: TaskStatus.CANCELLED,
+    TaskEventType.TASK_COMPLETED: TaskStatus.COMPLETED,
+    TaskEventType.TASK_FAILED: TaskStatus.FAILED,
+    TaskEventType.TASK_INTERRUPTED: TaskStatus.INTERRUPTED,
+}
+
+DiagnosticCode = Literal[
+    "simulated", "executor_failed", "executor_exception", "invalid_outcome",
+    "cancelled_before_start", "cancelled_by_executor", "shutdown_cancelled",
+]
+
+
+class EventMetadata(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    diagnostic_code: DiagnosticCode | None = None
+
+
+class TaskEvent(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    task_id: UUID
+    sequence: int = Field(ge=1, strict=True)
+    event_type: TaskEventType
+    timestamp: AwareDatetime
+    status: TaskStatus
+    metadata: EventMetadata = Field(default_factory=EventMetadata)
+
+    @model_validator(mode="after")
+    def validate_event(self):
+        if EVENT_STATUS[self.event_type] != self.status:
+            raise ValueError("event type does not match task status")
+        if self.timestamp.utcoffset() != timedelta(0):
+            raise ValueError("event timestamp must be UTC")
+        return self
 
 
 class TaskCreate(BaseModel):
@@ -116,10 +166,7 @@ class TaskSummary(BaseModel):
     started_at: AwareDatetime | None = None
     finished_at: AwareDatetime | None = None
     result_status: Literal["completed", "failed", "cancelled", "interrupted"] | None = None
-    diagnostic_code: Literal[
-        "simulated", "executor_failed", "executor_exception", "invalid_outcome",
-        "cancelled_before_start", "cancelled_by_executor", "shutdown_cancelled",
-    ] | None = None
+    diagnostic_code: DiagnosticCode | None = None
 
 
 class HealthResponse(BaseModel):

@@ -160,27 +160,38 @@ Phase 7.6.
 
 ## 8. Event Streaming
 
-Server-Sent Events will expose structured execution updates.
+Phase 7.4 exposes committed task lifecycle updates at
+`GET /api/v1/tasks/{task_id}/events` using Server-Sent Events (SSE).
+Each task has its own positive, strictly increasing sequence beginning at
+1. Task creation and each valid state transition commit their event under
+the same registry lock as the task state; unsuccessful or duplicate
+transitions do not create events. Each event contains only its task ID,
+sequence, timestamp, status, type and bounded safe metadata. Task text,
+source, prompts, workspace paths and raw exceptions are not included.
 
-Proposed event categories include:
+Frames use `text/event-stream`, with `id`, `event` and JSON `data` fields
+followed by a blank line. Clients may reconnect with `Last-Event-ID` to
+receive only later events. The endpoint rejects invalid or future cursors;
+if the requested history has been evicted, or an initial request cannot
+replay the complete history, it returns HTTP 409 before opening the stream.
+If an active client falls behind the bounded history, a `stream_reset`
+control frame ends the stream without inventing a lifecycle event ID;
+the client should fetch the task snapshot again.
 
-- task_created
-- task_started
-- model_call_started
-- model_call_completed
-- tool_call_started
-- tool_call_completed
-- approval_requested
-- approval_resolved
-- task_completed
-- task_failed
+History reads are independent snapshots: subscribers do not consume one
+another's events. Streams poll asynchronously with bounded frequency,
+emit `: heartbeat` comments while idle, and close once a terminal task's
+events have been sent. Heartbeats do not consume sequence numbers or
+history. Connections are capped; excess requests receive HTTP 503.
+Disconnecting releases the subscription but does not cancel the task.
+The default history limit is 128 events per task, the default connection
+limit is 16, and the default heartbeat interval is 10 seconds. A response
+asks proxies not to buffer, but individual proxies may ignore that header.
 
-Events must use bounded, sanitized payloads.
-
-Raw prompts, credentials, private source content, and full
-tool responses must not be streamed by default.
-
-Event delivery must not be treated as proof of durable storage.
+Only service task lifecycle events are currently available. Model calls,
+tokens, approvals, tools and coding runtime events are not synthesized;
+their integration remains future work. Event history is in memory and
+does not survive process restart or provide durable delivery.
 
 ## 9. Human Approval
 

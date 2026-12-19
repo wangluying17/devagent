@@ -1,6 +1,7 @@
 """Service workspace configuration and path validation."""
 
 import os
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +19,9 @@ class ServiceConfig:
     max_tasks: int = 128
     max_concurrency: int = 2
     queue_capacity: int = 32
+    event_history_capacity: int = 128
+    max_event_connections: int = 16
+    heartbeat_interval: float = 10.0
 
     def __post_init__(self):
 
@@ -48,6 +52,15 @@ class ServiceConfig:
         if type(self.queue_capacity) is not int or not 1 <= self.queue_capacity <= 1000:
             raise ValueError("invalid queue capacity")
 
+        if type(self.event_history_capacity) is not int or not 1 <= self.event_history_capacity <= 1000:
+            raise ValueError("invalid event history capacity")
+        if type(self.max_event_connections) is not int or not 1 <= self.max_event_connections <= 1000:
+            raise ValueError("invalid event connection limit")
+        if (type(self.heartbeat_interval) not in (int, float)
+                or not math.isfinite(self.heartbeat_interval)
+                or not 0 < self.heartbeat_interval <= 300):
+            raise ValueError("invalid heartbeat interval")
+
         object.__setattr__(
             self,
             "workspace_root",
@@ -55,7 +68,8 @@ class ServiceConfig:
         )
 
     @classmethod
-    def from_env(cls, *, max_tasks=128, max_concurrency=2, queue_capacity=32):
+    def from_env(cls, *, max_tasks=128, max_concurrency=2, queue_capacity=32,
+                 event_history_capacity=128, max_event_connections=16, heartbeat_interval=10.0):
 
         root = os.environ.get(
             "DEVAGENT_WORKSPACE_ROOT"
@@ -67,7 +81,9 @@ class ServiceConfig:
             )
 
         return cls(workspace_root=Path(root), max_tasks=max_tasks,
-                   max_concurrency=max_concurrency, queue_capacity=queue_capacity)
+                   max_concurrency=max_concurrency, queue_capacity=queue_capacity,
+                   event_history_capacity=event_history_capacity,
+                   max_event_connections=max_event_connections, heartbeat_interval=heartbeat_interval)
 
     def resolve_workspace(
         self,

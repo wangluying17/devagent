@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import (
@@ -13,6 +13,7 @@ from starlette.middleware.trustedhost import (
 
 from .config import ServiceConfig, WorkspaceError
 from .executor import TaskExecutor
+from .events import EventStream, EventStreamingResponse
 from .manager import (
     TaskConflictError,
     TaskManager,
@@ -38,6 +39,9 @@ def create_app(
     executor: TaskExecutor | None = None,
     max_concurrency: int = 2,
     queue_capacity: int = 32,
+    event_history_capacity: int = 128,
+    max_event_connections: int = 16,
+    heartbeat_interval: float = 10.0,
 ) -> FastAPI:
 
     if workspace_root is None:
@@ -46,6 +50,9 @@ def create_app(
             max_tasks=max_tasks,
             max_concurrency=max_concurrency,
             queue_capacity=queue_capacity,
+            event_history_capacity=event_history_capacity,
+            max_event_connections=max_event_connections,
+            heartbeat_interval=heartbeat_interval,
         )
 
     else:
@@ -55,10 +62,20 @@ def create_app(
             max_tasks=max_tasks,
             max_concurrency=max_concurrency,
             queue_capacity=queue_capacity,
+            event_history_capacity=event_history_capacity,
+            max_event_connections=max_event_connections,
+            heartbeat_interval=heartbeat_interval,
         )
 
     registry = TaskRegistry(
-        max_tasks=config.max_tasks
+        max_tasks=config.max_tasks,
+        event_history_capacity=config.event_history_capacity,
+    )
+
+    event_stream = EventStream(
+        registry,
+        max_connections=config.max_event_connections,
+        heartbeat_interval=config.heartbeat_interval,
     )
 
     manager = TaskManager(
@@ -87,6 +104,7 @@ def create_app(
     )
 
     app.state.task_manager = manager
+    app.state.event_stream = event_stream
 
     app.add_middleware(
         TrustedHostMiddleware,
@@ -187,6 +205,32 @@ def create_app(
             )
 
         return task
+
+    @app.get("/api/v1/tasks/{task_id}/events")
+    async def task_events(task_id: UUID, request: Request):
+        snapshot = registry.events_after(task_id, 0)
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail="task not found")
+        raw_cursor = request.headers.get("last-event-id")
+        if raw_cursor is None:
+            cursor = 0
+        elif (len(raw_cursor) > 19 or not raw_cursor
+              or not raw_cursor.isascii() or not raw_cursor.isdecimal()):
+            raise HTTPException(status_code=400, detail="invalid event cursor")
+        else:
+            cursor = int(raw_cursor)
+        if cursor > snapshot.latest_sequence:
+            raise HTTPException(status_code=400, detail="event cursor is in the future")
+        if cursor < snapshot.earliest_sequence - 1:
+            raise HTTPException(status_code=409, detail="event history is no longer available")
+        lease = event_stream.acquire()
+        if lease is None:
+            raise HTTPException(status_code=503, detail="event stream capacity reached")
+        try:
+            return EventStreamingResponse(event_stream.stream(task_id, cursor, lease), lease)
+        except BaseException:
+            lease.release()
+            raise
 
     @app.post(
         "/api/v1/tasks/{task_id}/cancel",

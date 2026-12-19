@@ -7,7 +7,11 @@ from threading import Lock
 from uuid import UUID, uuid4
 
 from .models import (
+    EVENT_STATUS,
+    EventMetadata,
     TaskCreate,
+    TaskEvent,
+    TaskEventType,
     TaskStatus,
     TaskSummary,
 )
@@ -26,6 +30,7 @@ _TRANSITIONS = {
 }
 _TERMINAL = {TaskStatus.COMPLETED, TaskStatus.FAILED,
              TaskStatus.CANCELLED, TaskStatus.INTERRUPTED}
+_EVENT_TYPES = {status: event_type for event_type, status in EVENT_STATUS.items()}
 
 
 @dataclass(frozen=True)
@@ -35,13 +40,27 @@ class TaskRecord:
     workspace: Path
     editable_files: tuple[str, ...]
     summary: TaskSummary
+    events: tuple[TaskEvent, ...] = ()
+    latest_sequence: int = 0
+
+
+@dataclass(frozen=True)
+class EventSnapshot:
+    events: tuple[TaskEvent, ...]
+    earliest_sequence: int
+    latest_sequence: int
+    status: TaskStatus
 
 
 class TaskRegistry:
 
-    def __init__(self, max_tasks: int = 128):
+    def __init__(self, max_tasks: int = 128, event_history_capacity: int = 128):
+
+        if type(event_history_capacity) is not int or not 1 <= event_history_capacity <= 1000:
+            raise ValueError("invalid event history capacity")
 
         self._max_tasks = max_tasks
+        self._event_history_capacity = event_history_capacity
         self._records: dict[UUID, TaskRecord] = {}
         self._lock = Lock()
 
@@ -70,11 +89,20 @@ class TaskRegistry:
                 created_at=datetime.now(timezone.utc),
             )
 
+            event = TaskEvent(
+                task_id=summary.task_id,
+                sequence=1,
+                event_type=TaskEventType.TASK_CREATED,
+                timestamp=summary.created_at,
+                status=TaskStatus.PENDING,
+            )
             record = TaskRecord(
                 request=request.model_copy(deep=True),
                 workspace=workspace,
                 editable_files=editable_files,
                 summary=summary,
+                events=(event,),
+                latest_sequence=1,
             )
 
             self._records[summary.task_id] = record
@@ -133,8 +161,34 @@ class TaskRegistry:
                 values["result_status"] = target.value
                 values["diagnostic_code"] = diagnostic_code
             summary = TaskSummary.model_validate(values)
-            self._records[task_id] = replace(record, summary=summary)
+            event = TaskEvent(
+                task_id=task_id,
+                sequence=record.latest_sequence + 1,
+                event_type=_EVENT_TYPES[target],
+                timestamp=now,
+                status=target,
+                metadata=EventMetadata(diagnostic_code=diagnostic_code),
+            )
+            events = (*record.events, event)[-self._event_history_capacity:]
+            self._records[task_id] = replace(
+                record, summary=summary, events=events, latest_sequence=event.sequence,
+            )
             return summary
+
+    def events_after(self, task_id: UUID, after: int = 0) -> EventSnapshot | None:
+        """Return a consistent, immutable snapshot of retained task events."""
+        if type(after) is not int or after < 0:
+            raise ValueError("invalid event cursor")
+        with self._lock:
+            record = self._records.get(task_id)
+            if record is None:
+                return None
+            return EventSnapshot(
+                events=tuple(event for event in record.events if event.sequence > after),
+                earliest_sequence=record.events[0].sequence,
+                latest_sequence=record.latest_sequence,
+                status=record.summary.status,
+            )
 
     def list_tasks(self) -> list[TaskSummary]:
 
