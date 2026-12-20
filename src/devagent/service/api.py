@@ -1,13 +1,16 @@
 """FastAPI application factory for the DevAgent service."""
 
 from contextlib import asynccontextmanager
+import hmac
+import os
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Security
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.middleware.trustedhost import (
     TrustedHostMiddleware,
 )
@@ -96,7 +99,37 @@ def create_app(
     heartbeat_interval: float = 10.0,
     approval_timeout: int = 120,
     approval_history_capacity: int = 16,
+    _runtime_token: str | None = None,
 ) -> FastAPI:
+
+    runtime_enabled = _runtime_token is not None
+    from .executor import RuntimeTaskExecutor
+    if isinstance(executor, RuntimeTaskExecutor) and not runtime_enabled:
+        raise ValueError("runtime execution requires authenticated runtime factory")
+    if runtime_enabled and (not isinstance(_runtime_token, str)
+                            or not 32 <= len(_runtime_token) <= 1024
+                            or not _runtime_token.isascii()
+                            or any(ord(char) < 33 or ord(char) > 126 for char in _runtime_token)
+                            or not isinstance(executor, RuntimeTaskExecutor)
+                            or max_concurrency != 1):
+        raise ValueError("invalid runtime configuration")
+    bearer = HTTPBearer(auto_error=False)
+
+    async def require_runtime_token(
+        request: Request,
+        credentials: HTTPAuthorizationCredentials | None = Security(bearer),
+    ):
+        headers = request.headers.getlist("authorization")
+        supplied = credentials.credentials if credentials is not None else ""
+        try:
+            matches = hmac.compare_digest(supplied, _runtime_token or "")
+        except TypeError:
+            matches = False
+        if credentials is None or len(headers) != 1 or not matches:
+            raise HTTPException(status_code=401, detail="authentication required",
+                                headers={"WWW-Authenticate": "Bearer"})
+
+    auth_dependencies = [Depends(require_runtime_token)] if runtime_enabled else []
 
     if workspace_root is None:
 
@@ -158,7 +191,7 @@ def create_app(
         version="1.0.0",
         description=(
             "Local agent task management API. "
-            "Execution is simulated when an executor is configured."
+            "Execution is disabled, simulated, or explicitly configured for local runtime."
         ),
         lifespan=lifespan,
     )
@@ -193,15 +226,20 @@ def create_app(
 
         return HealthResponse(
             execution_enabled=executor is not None,
-            execution_mode="simulated" if executor is not None else "disabled",
+            execution_mode=("runtime" if runtime_enabled else
+                            "simulated" if executor is not None else "disabled"),
         )
 
     @app.post(
         "/api/v1/tasks",
         response_model=TaskSummary,
         status_code=201,
+        dependencies=auth_dependencies,
     )
     async def create_task(request: TaskCreate):
+
+        if runtime_enabled and request.allow_model_data is not True:
+            raise HTTPException(status_code=403, detail="model data authorization required")
 
         try:
 
@@ -246,6 +284,7 @@ def create_app(
     @app.get(
         "/api/v1/tasks",
         response_model=list[TaskSummary],
+        dependencies=auth_dependencies,
     )
     def list_tasks():
 
@@ -254,6 +293,7 @@ def create_app(
     @app.get(
         "/api/v1/tasks/{task_id}",
         response_model=TaskSummary,
+        dependencies=auth_dependencies,
     )
     def get_task(task_id: UUID):
 
@@ -267,7 +307,7 @@ def create_app(
 
         return task
 
-    @app.get("/api/v1/tasks/{task_id}/events")
+    @app.get("/api/v1/tasks/{task_id}/events", dependencies=auth_dependencies)
     async def task_events(task_id: UUID, request: Request):
         snapshot = registry.events_after(task_id, 0)
         if snapshot is None:
@@ -296,6 +336,7 @@ def create_app(
     @app.post(
         "/api/v1/tasks/{task_id}/cancel",
         response_model=TaskSummary,
+        dependencies=auth_dependencies,
     )
     async def cancel_task(task_id: UUID):
         try:
@@ -305,21 +346,21 @@ def create_app(
         except TaskConflictError:
             raise HTTPException(status_code=409, detail="task is already finished") from None
 
-    @app.get("/api/v1/tasks/{task_id}/approvals", response_model=list[ApprovalView])
+    @app.get("/api/v1/tasks/{task_id}/approvals", response_model=list[ApprovalView], dependencies=auth_dependencies)
     def list_approvals(task_id: UUID):
         approvals = registry.list_approvals(task_id)
         if approvals is None:
             raise HTTPException(status_code=404, detail="task not found")
         return approvals
 
-    @app.get("/api/v1/tasks/{task_id}/approvals/{approval_id}", response_model=ApprovalView)
+    @app.get("/api/v1/tasks/{task_id}/approvals/{approval_id}", response_model=ApprovalView, dependencies=auth_dependencies)
     def get_approval(task_id: UUID, approval_id: UUID):
         approval = registry.get_approval(task_id, approval_id)
         if approval is None:
             raise HTTPException(status_code=404, detail="approval not found")
         return approval
 
-    @app.post("/api/v1/tasks/{task_id}/approvals/{approval_id}", response_model=ApprovalView)
+    @app.post("/api/v1/tasks/{task_id}/approvals/{approval_id}", response_model=ApprovalView, dependencies=auth_dependencies)
     def decide_approval(task_id: UUID, approval_id: UUID, decision: ApprovalDecision):
         try:
             approval = registry.resolve_approval(task_id, approval_id, decision)
@@ -337,3 +378,40 @@ def create_app(
 def create_approval_demo_app() -> FastAPI:
     """Create an opt-in, simulated approval service for local demonstrations."""
     return create_app(executor=SimulatedApprovalExecutor())
+
+
+def create_runtime_app(
+    workspace_root: str | Path | None = None,
+    *,
+    enabled: bool | None = None,
+    service_token: str | None = None,
+    provider_factory=None,
+) -> FastAPI:
+    """Create an explicitly enabled, authenticated local runtime service."""
+    if enabled is None:
+        enabled = os.environ.get("DEVAGENT_SERVICE_ENABLE_RUNTIME") == "1"
+    if enabled is not True:
+        raise ValueError("runtime execution is not enabled")
+
+    if service_token is None:
+        service_token = os.environ.get("DEVAGENT_SERVICE_TOKEN")
+    if (not isinstance(service_token, str) or not 32 <= len(service_token) <= 1024
+            or not service_token.isascii()
+            or any(ord(char) < 33 or ord(char) > 126 for char in service_token)):
+        raise ValueError("invalid service access token")
+
+    if workspace_root is None:
+        root = ServiceConfig.from_env().workspace_root
+    else:
+        root = ServiceConfig(workspace_root=Path(workspace_root)).workspace_root
+
+    if provider_factory is None:
+        def provider_factory():
+            from devagent.config import load_settings
+            from devagent.providers.deepseek import DeepSeekProvider
+            return DeepSeekProvider(load_settings())
+
+    from .executor import RuntimeTaskExecutor
+
+    executor = RuntimeTaskExecutor(root, provider_factory)
+    return create_app(root, executor=executor, max_concurrency=1, _runtime_token=service_token)

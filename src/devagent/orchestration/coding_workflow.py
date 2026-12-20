@@ -414,6 +414,8 @@ def run_multi_agent_repair(
     editable_files: tuple[str, ...],
     max_attempts: int = 3,
     max_model_calls: int | None = None,
+    should_stop=None,
+    stop_exception=None,
 ) -> MultiAgentRepairResult:
 
     if (
@@ -442,20 +444,30 @@ def run_multi_agent_repair(
         meter=meter,
     )
 
+    stop_options = {"stop_exception": stop_exception} if stop_exception is not None else {}
     loop = RepairLoop(
         actions,
         proposer,
         human_reviewer,
         editable_files=editable_files,
         max_attempts=max_attempts,
+        **stop_options,
     )
 
     result = loop.run(task)
 
-    tester_status, tester_note = analyze_repair(
-        meter,
-        result,
-    )
+    if should_stop is not None and should_stop():
+        tester_status, tester_note = "unavailable", None
+    else:
+        try:
+            tester_status, tester_note = analyze_repair(
+                meter,
+                result,
+            )
+        except BaseException as error:
+            if stop_exception is None or not isinstance(error, stop_exception):
+                raise
+            tester_status, tester_note = "unavailable", None
 
     usage = {
         **meter.summary(),

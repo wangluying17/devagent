@@ -2,6 +2,7 @@ import asyncio
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from uuid import uuid4
 
 import pytest
@@ -561,3 +562,89 @@ def test_waiting_approval_keeps_worker_slot(tmp_path):
         finally:
             await manager.shutdown()
     run(scenario())
+
+
+def test_runtime_operation_start_is_atomic_with_cancellation(tmp_path):
+    registry = TaskRegistry()
+    task_id = registry.create(request(), tmp_path, ("sample.py",)).task_id
+    registry.transition(task_id, {TaskStatus.PENDING}, TaskStatus.RUNNING)
+    token = registry.begin_runtime_operation(task_id, "tool", "run_tests")
+    assert token is not None
+    registry.transition(task_id, {TaskStatus.RUNNING}, TaskStatus.CANCELLATION_REQUESTED)
+    assert registry.begin_runtime_operation(task_id, "model") is None
+    registry.end_runtime_operation(task_id, token, True)
+    snapshot = registry.events_after(task_id)
+    assert [event.event_type.value for event in snapshot.events] == [
+        "task_created", "task_started", "tool_call_started",
+        "task_cancellation_requested", "tool_call_completed",
+    ]
+    assert snapshot.events[-1].status is TaskStatus.CANCELLATION_REQUESTED
+
+
+def test_runtime_summary_nested_data_cannot_mutate_registry(tmp_path):
+    registry = TaskRegistry()
+    task_id = registry.create(request(), tmp_path, ("sample.py",)).task_id
+    registry.transition(task_id, {TaskStatus.PENDING}, TaskStatus.RUNNING)
+    summary = {
+        "repair_status": "baseline_unusable", "repair_verified": False,
+        "model_attempts": 0, "applied_patches": 0, "write_attempted": False,
+        "baseline": {"status": "failed", "total_cases": 1,
+                     "outcomes": {"failed": 1}, "success": False},
+        "latest": None, "comparison": None,
+        "api_usage": {"attempted": 0, "complete": 0,
+                      "known_prompt_tokens": None, "known_completion_tokens": None,
+                      "known_total_tokens": None, "actual_prompt_tokens": None,
+                      "actual_completion_tokens": None, "actual_total_tokens": None},
+    }
+    committed = registry.transition(task_id, {TaskStatus.RUNNING}, TaskStatus.FAILED,
+                                    runtime_summary=summary)
+    for copy in (committed, registry.get(task_id), registry.list_tasks()[0],
+                 registry.get_record(task_id).summary):
+        copy.runtime_summary.baseline.outcomes.clear()
+        assert len(registry.get(task_id).runtime_summary.baseline.outcomes) == 1
+
+
+def test_runtime_verified_summary_rejects_inconsistent_test_evidence():
+    from devagent.service.models import RuntimeSummary
+
+    valid = {
+        "repair_status": "verified", "repair_verified": True,
+        "model_attempts": 1, "applied_patches": 1, "write_attempted": True,
+        "baseline": {"status": "failed", "total_cases": 1, "outcomes": {"failed": 1}, "success": False},
+        "latest": {"status": "passed", "total_cases": 1, "outcomes": {"passed": 1}, "success": True},
+        "comparison": {"fixed": 1, "regressed": 0, "removed": 0, "added": 0, "same_image": True},
+        "api_usage": {"attempted": 1, "complete": 0,
+                      "known_prompt_tokens": None, "known_completion_tokens": None,
+                      "known_total_tokens": None, "actual_prompt_tokens": None,
+                      "actual_completion_tokens": None, "actual_total_tokens": None},
+    }
+    assert RuntimeSummary.model_validate(valid).repair_verified is True
+    for change in (
+        lambda value: value["latest"].update(status="failed"),
+        lambda value: value["latest"].update(total_cases=0, outcomes={}),
+        lambda value: value["baseline"].update(status="passed"),
+        lambda value: value["comparison"].update(fixed=0),
+        lambda value: value["comparison"].update(regressed=1),
+        lambda value: value["comparison"].update(same_image=False),
+    ):
+        invalid = deepcopy(valid)
+        change(invalid)
+        with pytest.raises(ValidationError):
+            RuntimeSummary.model_validate(invalid)
+
+
+def test_runtime_patch_preview_is_complete_and_conservatively_rejects_sensitive_data(tmp_path):
+    from devagent.service.executor import _safe_preview
+
+    safe = "--- a/sample.py\n+++ b/sample.py\n@@ -1 +1 @@\n-    return a - b\n+    return a + b\n"
+    assert _safe_preview(safe, tmp_path) == safe
+    unsafe = [
+        safe + "+password = 123\n",
+        safe + "+value = 'synthetic secret'\n",
+        safe + "+value = 1 # private note\n",
+        safe + "+path = " + str(tmp_path) + "\n",
+        safe + "+value = sk-abcdefghijklmnop\n",
+    ]
+    for preview in unsafe:
+        with pytest.raises(ValueError):
+            _safe_preview(preview, tmp_path)

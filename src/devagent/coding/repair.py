@@ -48,6 +48,7 @@ class RepairStatus(str, Enum):
     VERIFICATION_FAILED = "verification_failed"
     ATTEMPTS_EXHAUSTED = "attempts_exhausted"
     ERROR = "error"
+    CANCELLED = "cancelled"
 
 
 class WorkspaceChanged(RuntimeError):
@@ -123,6 +124,7 @@ class RepairLoop:
         *,
         editable_files: tuple[str, ...],
         max_attempts: int = 3,
+        stop_exception=None,
     ):
 
         if (
@@ -169,6 +171,7 @@ class RepairLoop:
 
         self.editable_files = paths
         self.max_attempts = max_attempts
+        self.stop_exception = stop_exception
 
         self._used = False
         self._lock = Lock()
@@ -620,3 +623,8 @@ class RepairLoop:
                 RepairStatus.ERROR,
                 type(error).__name__,
             )
+
+        except BaseException as error:
+            if self.stop_exception is None or not isinstance(error, self.stop_exception):
+                raise
+            return finish(RepairStatus.CANCELLED, "repair cancelled")

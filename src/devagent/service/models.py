@@ -5,6 +5,10 @@ from enum import Enum
 from typing import Literal
 from uuid import UUID
 
+from devagent.coding.repair import RepairStatus
+from devagent.coding.test_execution import CaseOutcome, SuiteStatus
+from devagent.orchestration.state import WorkflowStatus
+
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -37,6 +41,12 @@ class TaskEventType(str, Enum):
     APPROVAL_RESOLVED = "approval_resolved"
     APPROVAL_CONSUMED = "approval_consumed"
     TASK_RESUMED = "task_resumed"
+    MODEL_CALL_STARTED = "model_call_started"
+    MODEL_CALL_COMPLETED = "model_call_completed"
+    MODEL_CALL_FAILED = "model_call_failed"
+    TOOL_CALL_STARTED = "tool_call_started"
+    TOOL_CALL_COMPLETED = "tool_call_completed"
+    TOOL_CALL_FAILED = "tool_call_failed"
 
 
 EVENT_STATUS = {
@@ -80,6 +90,12 @@ class TaskEvent(BaseModel):
             TaskEventType.APPROVAL_CONSUMED: {TaskStatus.WAITING_APPROVAL},
             TaskEventType.TASK_RESUMED: {TaskStatus.RUNNING},
         }
+        for event_type in (
+            TaskEventType.MODEL_CALL_STARTED, TaskEventType.MODEL_CALL_COMPLETED,
+            TaskEventType.MODEL_CALL_FAILED, TaskEventType.TOOL_CALL_STARTED,
+            TaskEventType.TOOL_CALL_COMPLETED, TaskEventType.TOOL_CALL_FAILED,
+        ):
+            allowed[event_type] = {TaskStatus.RUNNING, TaskStatus.CANCELLATION_REQUESTED}
         if self.status not in allowed.get(self.event_type, {EVENT_STATUS.get(self.event_type)}):
             raise ValueError("event type does not match task status")
         if self.timestamp.utcoffset() != timedelta(0):
@@ -100,6 +116,8 @@ class TaskCreate(BaseModel):
     )
 
     kind: Literal["repair"] = "repair"
+
+    allow_model_data: bool = False
 
     workspace: str = Field(
         default=".",
@@ -164,6 +182,129 @@ class TaskCreate(BaseModel):
         return 3 * self.max_attempts + 1
 
 
+class _SafeSummary(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class SuiteSummary(_SafeSummary):
+    status: SuiteStatus
+    total_cases: int = Field(ge=0, strict=True)
+    outcomes: dict[CaseOutcome, int]
+    success: bool = Field(strict=True)
+
+    @model_validator(mode="after")
+    def validate_counts(self):
+        if any(type(count) is not int or count < 0 for count in self.outcomes.values()):
+            raise ValueError("invalid outcome counts")
+        if sum(self.outcomes.values()) != self.total_cases:
+            raise ValueError("outcome counts do not match total")
+        if self.success and (
+            self.status is not SuiteStatus.PASSED
+            or self.total_cases == 0
+            or self.outcomes.get(CaseOutcome.PASSED, 0) != self.total_cases
+        ):
+            raise ValueError("successful suite requires passing tests")
+        return self
+
+
+class ComparisonSummary(_SafeSummary):
+    fixed: int = Field(ge=0, strict=True)
+    regressed: int = Field(ge=0, strict=True)
+    removed: int = Field(ge=0, strict=True)
+    added: int = Field(ge=0, strict=True)
+    same_image: bool = Field(strict=True)
+
+
+class ApiUsageSummary(_SafeSummary):
+    attempted: int = Field(ge=0, strict=True)
+    complete: int = Field(ge=0, strict=True)
+    known_prompt_tokens: int | None = Field(ge=0, default=None, strict=True)
+    known_completion_tokens: int | None = Field(ge=0, default=None, strict=True)
+    known_total_tokens: int | None = Field(ge=0, default=None, strict=True)
+    actual_prompt_tokens: int | None = Field(ge=0, default=None, strict=True)
+    actual_completion_tokens: int | None = Field(ge=0, default=None, strict=True)
+    actual_total_tokens: int | None = Field(ge=0, default=None, strict=True)
+
+
+class RoleUsageCounts(_SafeSummary):
+    attempted_calls: int = Field(ge=0, strict=True)
+    completed_calls: int = Field(ge=0, strict=True)
+    usage_covered_calls: int = Field(ge=0, strict=True)
+    known_total_tokens: int | None = Field(ge=0, default=None, strict=True)
+    actual_prompt_tokens: int | None = Field(ge=0, default=None, strict=True)
+    actual_completion_tokens: int | None = Field(ge=0, default=None, strict=True)
+    actual_total_tokens: int | None = Field(ge=0, default=None, strict=True)
+
+
+class RuntimeBudgetSummary(_SafeSummary):
+    max_model_calls: int = Field(ge=1, strict=True)
+    attempted_model_calls: int = Field(ge=0, strict=True)
+    remaining_model_calls: int = Field(ge=0, strict=True)
+
+
+class RoleUsageSummary(_SafeSummary):
+    planner: RoleUsageCounts
+    coder: RoleUsageCounts
+    reviewer: RoleUsageCounts
+    tester: RoleUsageCounts
+    total: RoleUsageCounts
+    budget: RuntimeBudgetSummary
+
+
+class ProposalAttemptSummary(_SafeSummary):
+    attempt: int = Field(ge=1, strict=True)
+    workflow_id: UUID | None
+    status: WorkflowStatus
+    dispatch_order: tuple[Literal["plan", "propose", "review"], ...]
+    message_count: int = Field(ge=0, strict=True)
+    artifact_count: int = Field(ge=0, strict=True)
+
+
+class MultiAgentSummary(_SafeSummary):
+    proposal_attempts: tuple[ProposalAttemptSummary, ...] = Field(max_length=5)
+    review_rejections: int = Field(ge=0, strict=True)
+    budget_denials: int = Field(ge=0, strict=True)
+    tester_status: Literal["not_run", "unavailable", "completed"]
+    role_usage: RoleUsageSummary
+
+
+class RuntimeSummary(_SafeSummary):
+    repair_status: RepairStatus
+    approval_outcome: Literal["denied", "expired"] | None = None
+    repair_verified: bool = Field(strict=True)
+    model_attempts: int = Field(ge=0, strict=True)
+    applied_patches: int = Field(ge=0, strict=True)
+    write_attempted: bool = Field(strict=True)
+    baseline: SuiteSummary | None
+    latest: SuiteSummary | None
+    comparison: ComparisonSummary | None
+    api_usage: ApiUsageSummary
+    multi_agent: MultiAgentSummary | None = None
+
+    @model_validator(mode="after")
+    def validate_verification(self):
+        if self.repair_verified != (self.repair_status is RepairStatus.VERIFIED):
+            raise ValueError("repair verification does not match status")
+        if self.repair_verified and (
+            self.baseline is None or self.latest is None or not self.latest.success
+            or self.comparison is None
+        ):
+            raise ValueError("repair verification requires test evidence")
+        if self.repair_verified and (
+            self.baseline.status is not SuiteStatus.FAILED
+            or any(self.baseline.outcomes.get(outcome, 0) for outcome in (
+                CaseOutcome.SKIPPED, CaseOutcome.NOT_RUN, CaseOutcome.XPASSED,
+            ))
+            or self.comparison.fixed == 0
+            or self.comparison.regressed != 0
+            or self.comparison.removed != 0
+            or self.comparison.added != 0
+            or not self.comparison.same_image
+        ):
+            raise ValueError("repair verification requires a valid test comparison")
+        return self
+
+
 class TaskSummary(BaseModel):
 
     model_config = ConfigDict(
@@ -180,10 +321,11 @@ class TaskSummary(BaseModel):
     finished_at: AwareDatetime | None = None
     result_status: Literal["completed", "failed", "cancelled", "interrupted"] | None = None
     diagnostic_code: DiagnosticCode | None = None
+    runtime_summary: RuntimeSummary | None = None
 
 
 class HealthResponse(BaseModel):
 
     status: str = "ok"
     execution_enabled: bool = False
-    execution_mode: Literal["disabled", "simulated"] = "disabled"
+    execution_mode: Literal["disabled", "simulated", "runtime"] = "disabled"

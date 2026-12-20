@@ -1,4 +1,5 @@
 from uuid import uuid4
+import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 from time import monotonic, sleep
@@ -592,3 +593,532 @@ def test_demo_factory_enables_only_simulated_approvals(workspace, payload, monke
         wait_for_pending_approval(client, task_id)
         assert client.post(f"/api/v1/tasks/{task_id}/cancel").status_code == 200
         wait_for_status(client, task_id, "cancelled")
+
+
+def test_runtime_factory_requires_explicit_enablement_and_valid_token(workspace):
+    from devagent.service.api import create_runtime_app
+
+    def provider_factory():
+        pytest.fail("provider must not be initialized")
+
+    with pytest.raises((ValueError, RuntimeError)):
+        create_runtime_app(workspace, enabled=False, service_token="t" * 32,
+                           provider_factory=provider_factory)
+    for token in ("", "short", "x" * 31):
+        with pytest.raises((ValueError, RuntimeError)):
+            create_runtime_app(workspace, enabled=True, service_token=token,
+                               provider_factory=provider_factory)
+
+
+def test_runtime_bearer_and_explicit_model_data_consent(workspace, payload):
+    from devagent.service.api import create_runtime_app
+
+    token = "t" * 32
+    calls = []
+
+    def provider_factory():
+        calls.append(True)
+        pytest.fail("provider must stay lazy before a proposal")
+
+    app = create_runtime_app(workspace, enabled=True, service_token=token,
+                             provider_factory=provider_factory)
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.get("/health").json()["execution_mode"] == "runtime"
+        for headers in ({}, {"Authorization": "Bearer wrong"}):
+            assert client.get("/api/v1/tasks", headers=headers).status_code == 401
+            assert client.post("/api/v1/tasks", headers=headers, json=payload).status_code == 401
+        assert client.get(f"/api/v1/tasks?token={token}").status_code == 401
+        auth = {"Authorization": f"Bearer {token}"}
+        assert client.post("/api/v1/tasks", headers=auth, json=payload).status_code in {400, 403, 422}
+        assert client.post("/api/v1/tasks", headers=auth,
+                           json={**payload, "allow_model_data": 1}).status_code == 422
+        assert client.get("/api/v1/tasks", headers=auth).json() == []
+        assert calls == []
+        created = client.post("/api/v1/tasks", headers=auth,
+                              json={**payload, "allow_model_data": True})
+        assert created.status_code == 201
+        task_id = created.json()["task_id"]
+        for suffix in ("", "/approvals", "/events"):
+            assert client.get(f"/api/v1/tasks/{task_id}{suffix}").status_code == 401
+        assert client.post(f"/api/v1/tasks/{task_id}/cancel").status_code == 401
+        assert client.get("/openapi.json").json()["components"]["securitySchemes"]
+        assert client.post(f"/api/v1/tasks/{task_id}/cancel", headers=auth).status_code == 200
+        assert calls == []
+
+
+def wait_runtime_approvals(client, task_id, headers, timeout=5):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        response = client.get(f"/api/v1/tasks/{task_id}/approvals", headers=headers)
+        assert response.status_code == 200
+        pending = [item for item in response.json() if item["state"] == "pending"]
+        if pending:
+            return pending[0]
+        sleep(0.01)
+    pytest.fail("runtime approval did not become pending")
+
+
+def wait_runtime_status(client, task_id, headers, expected, timeout=5):
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        result = client.get(f"/api/v1/tasks/{task_id}", headers=headers).json()
+        if result["status"] == expected:
+            return result
+        sleep(0.01)
+    pytest.fail(f"runtime task did not reach {expected}")
+
+
+def test_runtime_denied_baseline_starts_no_tool_or_model(workspace, payload):
+    from devagent.service.api import create_runtime_app
+
+    token = "r" * 32
+    calls = []
+    def provider_factory():
+        calls.append(True)
+        pytest.fail("provider must not be initialized after baseline refusal")
+    original = (workspace / "calculator.py").read_bytes()
+    app = create_runtime_app(workspace, enabled=True, service_token=token,
+                             provider_factory=provider_factory)
+    auth = {"Authorization": f"Bearer {token}"}
+    with TestClient(app, base_url="http://localhost") as client:
+        request = {**payload, "strategy": "single", "allow_model_data": True}
+        task_id = client.post("/api/v1/tasks", json=request, headers=auth).json()["task_id"]
+        approval = wait_runtime_approvals(client, task_id, auth)
+        assert approval["operation"] == "run_tests"
+        assert "Command: pytest" in approval["preview"]
+        assert str(workspace) not in approval["preview"]
+        decision = {"decision": "deny", "operation_digest": approval["operation_digest"]}
+        url = f"/api/v1/tasks/{task_id}/approvals/{approval['approval_id']}"
+        assert client.get(url).status_code == 401
+        assert client.post(url, json=decision).status_code == 401
+        wrong_digest = "a" * 64 if approval["operation_digest"] != "a" * 64 else "b" * 64
+        assert client.post(url, json={"decision": "approve", "operation_digest": wrong_digest},
+                           headers=auth).status_code == 409
+        assert client.get(url, headers=auth).json()["state"] == "pending"
+        assert client.post(url, json=decision, headers=auth).status_code == 200
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            result = client.get(f"/api/v1/tasks/{task_id}", headers=auth).json()
+            if result["status"] in {"failed", "completed", "cancelled", "interrupted"}:
+                break
+            sleep(0.01)
+        else:
+            pytest.fail("runtime task did not terminate")
+        assert result["status"] == "failed"
+        assert result["runtime_summary"]["repair_status"] == "approval_denied"
+        assert result["runtime_summary"]["approval_outcome"] == "denied"
+        assert result["runtime_summary"]["write_attempted"] is False
+        stream = client.get(f"/api/v1/tasks/{task_id}/events", headers=auth).text
+        assert "tool_call_started" not in stream and "model_call_started" not in stream
+        assert token not in stream and str(workspace) not in stream
+    assert calls == []
+    assert (workspace / "calculator.py").read_bytes() == original
+
+
+def test_runtime_serializes_waiting_tasks(workspace, payload):
+    from devagent.service.api import create_runtime_app
+
+    nested = workspace / "nested"
+    nested.mkdir()
+    (nested / "calculator.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    app = create_runtime_app(workspace, enabled=True, service_token="s" * 32,
+                             provider_factory=lambda: pytest.fail("unexpected provider call"))
+    auth = {"Authorization": "Bearer " + "s" * 32}
+    with TestClient(app, base_url="http://localhost") as client:
+        request = {**payload, "allow_model_data": True}
+        first = client.post("/api/v1/tasks", headers=auth, json=request).json()["task_id"]
+        wait_runtime_approvals(client, first, auth)
+        second = client.post("/api/v1/tasks", headers=auth,
+                             json={**request, "workspace": "nested"}).json()["task_id"]
+        assert client.get(f"/api/v1/tasks/{second}", headers=auth).json()["status"] == "pending"
+        assert client.post(f"/api/v1/tasks/{first}/cancel", headers=auth).status_code == 200
+        wait_runtime_status(client, first, auth, "cancelled")
+        events = client.get(f"/api/v1/tasks/{first}/events", headers=auth).text
+        assert "model_call_started" not in events and "tool_call_started" not in events
+        wait_runtime_approvals(client, second, auth)
+        assert client.post(f"/api/v1/tasks/{second}/cancel", headers=auth).status_code == 200
+
+
+def test_runtime_approval_timeout_is_distinct_from_denial(workspace, payload, monkeypatch):
+    from devagent.service.api import create_runtime_app
+
+    tick = [100.0]
+    monkeypatch.setattr("devagent.service.registry.monotonic", lambda: tick[0])
+    monkeypatch.setattr("devagent.service.manager.monotonic", lambda: tick[0])
+    app = create_runtime_app(workspace, enabled=True, service_token="e" * 32,
+                             provider_factory=lambda: pytest.fail("provider must stay uninitialized"))
+    auth = {"Authorization": "Bearer " + "e" * 32}
+    with TestClient(app, base_url="http://localhost") as client:
+        task_id = client.post("/api/v1/tasks", headers=auth,
+            json={**payload, "strategy": "single", "allow_model_data": True}).json()["task_id"]
+        approval = wait_runtime_approvals(client, task_id, auth)
+        tick[0] = 1000.0
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            result = client.get(f"/api/v1/tasks/{task_id}", headers=auth).json()
+            if result["status"] in {"failed", "completed", "cancelled", "interrupted"}:
+                break
+            sleep(0.01)
+        else:
+            pytest.fail("runtime task did not terminate after approval timeout")
+        assert result["status"] == "failed"
+        assert result["runtime_summary"]["repair_status"] == "approval_denied"
+        assert result["runtime_summary"]["approval_outcome"] == "expired"
+        detail = client.get(f"/api/v1/tasks/{task_id}/approvals/{approval['approval_id']}", headers=auth)
+        assert detail.json()["state"] == "expired"
+
+
+def test_runtime_provider_instances_are_lazy_and_per_task(workspace, payload, monkeypatch):
+    from devagent.coding.repair import RepairResult, RepairStatus
+    from devagent.service.api import create_runtime_app
+
+    instances = []
+    class FakeProvider:
+        last_usage = None
+        def complete(self, messages, *, tools=None, tool_choice=None):
+            return {"role": "assistant", "content": "NO_PATCH"}
+    def provider_factory():
+        instance = FakeProvider()
+        instances.append(instance)
+        return instance
+    class FakeLoop:
+        def __init__(self, actions, proposer, reviewer, **kwargs):
+            self.proposer = proposer
+        def run(self, task):
+            self.proposer.provider.complete([{"role": "user", "content": task}],
+                                            tools=None, tool_choice=None)
+            return RepairResult(RepairStatus.NO_PATCH, "", None, None, None, 1, 0, False)
+    monkeypatch.setattr("devagent.coding.repair.RepairLoop", FakeLoop)
+    app = create_runtime_app(workspace, enabled=True, service_token="i" * 32,
+                             provider_factory=provider_factory)
+    auth = {"Authorization": "Bearer " + "i" * 32}
+    with TestClient(app, base_url="http://localhost") as client:
+        assert instances == []
+        request = {**payload, "strategy": "single", "allow_model_data": True}
+        for expected_count in (1, 2):
+            task_id = client.post("/api/v1/tasks", json=request, headers=auth).json()["task_id"]
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                result = client.get(f"/api/v1/tasks/{task_id}", headers=auth).json()
+                if result["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+                    break
+                sleep(0.01)
+            else:
+                pytest.fail("fake runtime task did not finish")
+            assert result["status"] == "failed"
+            assert result["runtime_summary"]["repair_status"] == "no_patch"
+            assert result["runtime_summary"]["api_usage"]["actual_total_tokens"] is None
+            assert len(instances) == expected_count
+            events = client.get(f"/api/v1/tasks/{task_id}/events", headers=auth).text
+            assert "model_call_started" in events and "model_call_completed" in events
+            assert "tool_call_started" not in events
+    assert instances[0] is not instances[1]
+
+
+def test_provider_initialization_failure_does_not_fabricate_call_event(workspace, payload, monkeypatch):
+    from devagent.service.api import create_runtime_app
+
+    class FakeLoop:
+        def __init__(self, actions, proposer, reviewer, **kwargs):
+            self.proposer = proposer
+        def run(self, task):
+            self.proposer.provider.complete([{"role": "user", "content": task}],
+                                            tools=None, tool_choice=None)
+            pytest.fail("provider initialization should fail")
+    monkeypatch.setattr("devagent.coding.repair.RepairLoop", FakeLoop)
+    def provider_factory():
+        raise RuntimeError("synthetic private provider error")
+    app = create_runtime_app(workspace, enabled=True, service_token="f" * 32,
+                             provider_factory=provider_factory)
+    auth = {"Authorization": "Bearer " + "f" * 32}
+    with TestClient(app, base_url="http://localhost") as client:
+        task_id = client.post("/api/v1/tasks", headers=auth,
+            json={**payload, "strategy": "single", "allow_model_data": True}).json()["task_id"]
+        result = wait_runtime_status(client, task_id, auth, "interrupted")
+        assert "synthetic private provider error" not in str(result)
+        events = client.get(f"/api/v1/tasks/{task_id}/events", headers=auth).text
+        assert "model_call_started" not in events and "model_call_failed" not in events
+
+
+def test_runtime_rejects_reused_provider_instance(workspace, payload, monkeypatch):
+    from devagent.coding.repair import RepairResult, RepairStatus
+    from devagent.service.api import create_runtime_app
+
+    class Provider:
+        last_usage = None
+        def complete(self, messages, *, tools=None, tool_choice=None):
+            return {"role": "assistant", "content": "NO_PATCH"}
+    class FakeLoop:
+        def __init__(self, actions, proposer, reviewer, **kwargs):
+            self.proposer = proposer
+        def run(self, task):
+            self.proposer.provider.complete([{"role": "user", "content": task}],
+                                            tools=None, tool_choice=None)
+            return RepairResult(RepairStatus.NO_PATCH, "", None, None, None, 1, 0, False)
+    monkeypatch.setattr("devagent.coding.repair.RepairLoop", FakeLoop)
+    shared = Provider()
+    app = create_runtime_app(workspace, enabled=True, service_token="r" * 32,
+                             provider_factory=lambda: shared)
+    auth = {"Authorization": "Bearer " + "r" * 32}
+    with TestClient(app, base_url="http://localhost") as client:
+        request = {**payload, "strategy": "single", "allow_model_data": True}
+        first = client.post("/api/v1/tasks", json=request, headers=auth).json()["task_id"]
+        wait_runtime_status(client, first, auth, "failed")
+        second = client.post("/api/v1/tasks", json=request, headers=auth).json()["task_id"]
+        wait_runtime_status(client, second, auth, "interrupted")
+        events = client.get(f"/api/v1/tasks/{second}/events", headers=auth).text
+        assert "model_call_started" not in events
+
+
+def test_runtime_rechecks_workspace_after_core_approval(workspace, payload, monkeypatch):
+    from devagent.coding.approval import ApprovalGate
+    from devagent.service.api import create_runtime_app
+
+    source = workspace / "calculator.py"
+    original_approve = ApprovalGate.approve
+    def approve_then_change(self, *args, **kwargs):
+        result = original_approve(self, *args, **kwargs)
+        source.write_text("def add(a, b):\n    return a * b\n", encoding="utf-8")
+        return result
+    monkeypatch.setattr(ApprovalGate, "approve", approve_then_change)
+    calls = []
+    def provider_factory():
+        calls.append(True)
+        pytest.fail("provider must not run after workspace mutation")
+    auth = {"Authorization": "Bearer " + "w" * 32}
+    app = create_runtime_app(workspace, enabled=True, service_token="w" * 32,
+                             provider_factory=provider_factory)
+    with TestClient(app, base_url="http://localhost") as client:
+        task_id = client.post("/api/v1/tasks", headers=auth,
+            json={**payload, "strategy": "single", "allow_model_data": True}).json()["task_id"]
+        approval = wait_runtime_approvals(client, task_id, auth)
+        response = client.post(f"/api/v1/tasks/{task_id}/approvals/{approval['approval_id']}",
+            headers=auth, json={"decision": "approve", "operation_digest": approval["operation_digest"]})
+        assert response.status_code == 200
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            result = client.get(f"/api/v1/tasks/{task_id}", headers=auth).json()
+            if result["status"] in {"failed", "completed", "cancelled", "interrupted"}:
+                break
+            sleep(0.01)
+        else:
+            pytest.fail("runtime task did not terminate")
+        assert result["status"] in {"failed", "interrupted"}
+        assert result["runtime_summary"] is None or not result["runtime_summary"]["repair_verified"]
+        events = client.get(f"/api/v1/tasks/{task_id}/events", headers=auth).text
+        assert "model_call_started" not in events
+        assert "tool_call_failed" in events
+    assert calls == []
+
+
+def test_runtime_cancel_waits_for_started_operation_and_retains_result(workspace, payload, monkeypatch):
+    from devagent.coding.approved_actions import ApprovedCodingActions
+    from devagent.coding.test_execution import CaseOutcome, CaseResult, SuiteResult, SuiteStatus
+    from devagent.service.api import create_runtime_app
+
+    started = Event()
+    release = Event()
+    def fake_synthetic_test(self, plan):
+        started.set()
+        assert release.wait(5)
+        return SuiteResult(SuiteStatus.FAILED, cases=(
+            CaseResult("test_public.py::test_add", CaseOutcome.FAILED, "call", "", ""),
+        ))
+    monkeypatch.setattr(ApprovedCodingActions, "run_tests", fake_synthetic_test)
+    app = create_runtime_app(workspace, enabled=True, service_token="c" * 32,
+                             provider_factory=lambda: pytest.fail("model must not run"))
+    auth = {"Authorization": "Bearer " + "c" * 32}
+    with TestClient(app, base_url="http://localhost") as client:
+        try:
+            task_id = client.post("/api/v1/tasks", headers=auth,
+                json={**payload, "strategy": "single", "allow_model_data": True}).json()["task_id"]
+            approval = wait_runtime_approvals(client, task_id, auth)
+            assert client.post(f"/api/v1/tasks/{task_id}/approvals/{approval['approval_id']}",
+                headers=auth, json={"decision": "approve", "operation_digest": approval["operation_digest"]}).status_code == 200
+            assert started.wait(5)
+            cancelled = client.post(f"/api/v1/tasks/{task_id}/cancel", headers=auth)
+            assert cancelled.json()["status"] == "cancellation_requested"
+            assert client.get(f"/api/v1/tasks/{task_id}", headers=auth).json()["status"] == "cancellation_requested"
+            release.set()
+            result = wait_runtime_status(client, task_id, auth, "cancelled")
+            assert result["runtime_summary"]["baseline"]["status"] == "failed"
+            assert result["runtime_summary"]["baseline"]["total_cases"] == 1
+            events = client.get(f"/api/v1/tasks/{task_id}/events", headers=auth).text
+            assert "tool_call_started" in events and "tool_call_completed" in events
+            assert "model_call_started" not in events
+        finally:
+            release.set()
+
+
+def test_runtime_preserves_completed_model_usage_after_cancel(workspace, payload, monkeypatch):
+    from types import SimpleNamespace
+    from devagent.coding.repair import RepairResult, RepairStatus
+    from devagent.service.api import create_runtime_app
+
+    started = Event()
+    release = Event()
+    class Provider:
+        last_usage = None
+        def complete(self, messages, *, tools=None, tool_choice=None):
+            started.set()
+            assert release.wait(5)
+            self.last_usage = SimpleNamespace(prompt_tokens=2, completion_tokens=1, total_tokens=3)
+            return {"role": "assistant", "content": "NO_PATCH"}
+    class FakeLoop:
+        def __init__(self, actions, proposer, reviewer, **kwargs):
+            self.proposer = proposer
+        def run(self, task):
+            self.proposer.provider.complete([{"role": "user", "content": task}],
+                                            tools=None, tool_choice=None)
+            return RepairResult(RepairStatus.NO_PATCH, "", None, None, None, 1, 0, False)
+    monkeypatch.setattr("devagent.coding.repair.RepairLoop", FakeLoop)
+    app = create_runtime_app(workspace, enabled=True, service_token="m" * 32, provider_factory=Provider)
+    auth = {"Authorization": "Bearer " + "m" * 32}
+    with TestClient(app, base_url="http://localhost") as client:
+        try:
+            task_id = client.post("/api/v1/tasks", headers=auth,
+                json={**payload, "strategy": "single", "allow_model_data": True}).json()["task_id"]
+            assert started.wait(5)
+            assert client.post(f"/api/v1/tasks/{task_id}/cancel", headers=auth).json()["status"] == "cancellation_requested"
+            release.set()
+            result = wait_runtime_status(client, task_id, auth, "cancelled")
+            assert result["runtime_summary"]["api_usage"]["actual_total_tokens"] == 3
+            events = client.get(f"/api/v1/tasks/{task_id}/events", headers=auth).text
+            assert "model_call_started" in events and "model_call_completed" in events
+            assert "tool_call_started" not in events
+        finally:
+            release.set()
+
+
+def test_runtime_unknown_started_operation_is_interrupted(workspace, payload, monkeypatch):
+    from devagent.coding.approved_actions import ApprovedCodingActions
+    from devagent.service.api import create_runtime_app
+
+    def unknown_test_result(self, plan):
+        raise RuntimeError("private synthetic failure")
+    monkeypatch.setattr(ApprovedCodingActions, "run_tests", unknown_test_result)
+    app = create_runtime_app(workspace, enabled=True, service_token="u" * 32,
+                             provider_factory=lambda: pytest.fail("model must not run"))
+    auth = {"Authorization": "Bearer " + "u" * 32}
+    with TestClient(app, base_url="http://localhost") as client:
+        task_id = client.post("/api/v1/tasks", headers=auth,
+            json={**payload, "strategy": "single", "allow_model_data": True}).json()["task_id"]
+        approval = wait_runtime_approvals(client, task_id, auth)
+        assert client.post(f"/api/v1/tasks/{task_id}/approvals/{approval['approval_id']}",
+            headers=auth, json={"decision": "approve", "operation_digest": approval["operation_digest"]}).status_code == 200
+        result = wait_runtime_status(client, task_id, auth, "interrupted")
+        assert "private synthetic failure" not in str(result)
+        events = client.get(f"/api/v1/tasks/{task_id}/events", headers=auth).text
+        assert "tool_call_started" in events and "tool_call_failed" in events
+        assert "private synthetic failure" not in events
+
+
+def test_runtime_multi_budget_limits_actual_model_calls(workspace, payload, monkeypatch):
+    from devagent.coding.approved_actions import ApprovedCodingActions
+    from devagent.coding.benchmark import BENCHMARK_TASKS
+    from devagent.coding.test_execution import CaseOutcome, CaseResult, SuiteResult, SuiteStatus
+    from devagent.orchestration.benchmark import ReferenceMultiRoleProvider
+    from devagent.service.api import create_runtime_app
+
+    def fake_failing_tests(self, plan):
+        return SuiteResult(SuiteStatus.FAILED, cases=(
+            CaseResult("test_public.py::test_add", CaseOutcome.FAILED, "call", "", ""),
+        ))
+    monkeypatch.setattr(ApprovedCodingActions, "run_tests", fake_failing_tests)
+    task = BENCHMARK_TASKS[0]
+    app = create_runtime_app(workspace, enabled=True, service_token="b" * 32,
+                             provider_factory=lambda: ReferenceMultiRoleProvider(task))
+    auth = {"Authorization": "Bearer " + "b" * 32}
+    original = (workspace / "calculator.py").read_bytes()
+    with TestClient(app, base_url="http://localhost") as client:
+        task_id = client.post("/api/v1/tasks", headers=auth, json={
+            **payload, "strategy": "multi", "allow_model_data": True,
+            "max_attempts": 1, "max_model_calls": 1,
+        }).json()["task_id"]
+        approval = wait_runtime_approvals(client, task_id, auth)
+        assert client.post(f"/api/v1/tasks/{task_id}/approvals/{approval['approval_id']}",
+            headers=auth, json={"decision": "approve", "operation_digest": approval["operation_digest"]}).status_code == 200
+        result = wait_runtime_status(client, task_id, auth, "failed")
+        multi = result["runtime_summary"]["multi_agent"]
+        assert multi["budget_denials"] >= 1
+        assert multi["role_usage"]["budget"]["attempted_model_calls"] == 1
+        assert multi["role_usage"]["budget"]["max_model_calls"] == 1
+        events = client.get(f"/api/v1/tasks/{task_id}/events", headers=auth).text
+        assert events.count("event: model_call_started\n") == 1
+    assert (workspace / "calculator.py").read_bytes() == original
+
+
+@pytest.mark.skipif(os.environ.get("DEVAGENT_DOCKER_INTEGRATION") != "1",
+                    reason="requires explicitly enabled Docker integration")
+def test_runtime_reference_provider_real_docker_repair(tmp_path):
+    from devagent.coding.benchmark import BENCHMARK_TASKS
+    from devagent.orchestration.benchmark import ReferenceMultiRoleProvider
+    from devagent.service.api import create_runtime_app
+
+    task = BENCHMARK_TASKS[0]
+    source = tmp_path / "solution.py"
+    source.write_text(task.buggy_source, encoding="utf-8")
+    tests = tmp_path / "test_public.py"
+    tests.write_text(task.public_tests, encoding="utf-8")
+    before_tests = tests.read_bytes()
+    calls = []
+    def provider_factory():
+        provider = ReferenceMultiRoleProvider(task)
+        calls.append(provider)
+        return provider
+    token = "q" * 32
+    auth = {"Authorization": f"Bearer {token}"}
+    app = create_runtime_app(tmp_path, enabled=True, service_token=token,
+                             provider_factory=provider_factory)
+    with TestClient(app, base_url="http://localhost") as client:
+        created = client.post("/api/v1/tasks", headers=auth, json={
+            "task": task.description, "editable_files": ["solution.py"],
+            "strategy": "multi", "max_attempts": 1, "max_model_calls": 4,
+            "allow_model_data": True,
+        })
+        assert created.status_code == 201
+        task_id = created.json()["task_id"]
+        approved = set()
+        operations = []
+        deadline = monotonic() + 45
+        while monotonic() < deadline:
+            approvals = client.get(f"/api/v1/tasks/{task_id}/approvals", headers=auth).json()
+            for approval in approvals:
+                if approval["state"] != "pending" or approval["approval_id"] in approved:
+                    continue
+                operations.append(approval["operation"])
+                assert str(tmp_path) not in approval["preview"] and token not in approval["preview"]
+                assert approval["operation_digest"] in approval["preview"]
+                if approval["operation"] == "apply_patch":
+                    assert "solution.py" in approval["preview"] and "Unified diff:" in approval["preview"]
+                    assert "Preview digest:" in approval["preview"]
+                else:
+                    assert "Command: pytest" in approval["preview"] and "Source digest:" in approval["preview"]
+                response = client.post(
+                    f"/api/v1/tasks/{task_id}/approvals/{approval['approval_id']}", headers=auth,
+                    json={"decision": "approve", "operation_digest": approval["operation_digest"]},
+                )
+                assert response.status_code == 200
+                approved.add(approval["approval_id"])
+            summary = client.get(f"/api/v1/tasks/{task_id}", headers=auth).json()
+            if summary["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+                break
+            sleep(0.01)
+        else:
+            pytest.fail("Docker repair did not terminate")
+        assert summary["status"] == "completed", summary
+        runtime = summary["runtime_summary"]
+        assert runtime["repair_status"] == "verified" and runtime["repair_verified"] is True
+        assert runtime["applied_patches"] == 1 and runtime["write_attempted"] is True
+        assert runtime["latest"]["success"] is True
+        assert runtime["api_usage"]["actual_total_tokens"] is None
+        assert runtime["multi_agent"]["role_usage"]["budget"]["attempted_model_calls"] <= 4
+        assert operations == ["run_tests", "apply_patch", "run_tests"]
+        assert len(calls) == 1
+        assert source.read_text(encoding="utf-8") == task.reference_source
+        assert tests.read_bytes() == before_tests
+        approvals = client.get(f"/api/v1/tasks/{task_id}/approvals", headers=auth).json()
+        assert [item["state"] for item in approvals] == ["consumed"] * 3
+        events = client.get(f"/api/v1/tasks/{task_id}/events", headers=auth).text
+        assert "tool_call_started" in events and "model_call_started" in events
+        assert token not in events and task.reference_source not in events and str(tmp_path) not in events

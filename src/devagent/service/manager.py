@@ -165,7 +165,7 @@ class TaskManager:
                 return ExecutionOutcome(TaskStatus.INTERRUPTED, "invalid_outcome")
             if not isinstance(result, ExecutionOutcome):
                 return ExecutionOutcome(TaskStatus.INTERRUPTED, "invalid_outcome")
-            return ExecutionOutcome(result.status, result.diagnostic_code)
+            return ExecutionOutcome(result.status, result.diagnostic_code, result.runtime_summary)
         except BaseException:
             self.registry.abort_waiting(task_id)
             return ExecutionOutcome(TaskStatus.INTERRUPTED, "executor_exception")
@@ -192,7 +192,8 @@ class TaskManager:
                         and current.status == TaskStatus.RUNNING):
                     outcome = ExecutionOutcome(TaskStatus.INTERRUPTED, "invalid_outcome")
                 self.registry.transition(task_id, {TaskStatus.RUNNING, TaskStatus.CANCELLATION_REQUESTED},
-                                         outcome.status, diagnostic_code=outcome.diagnostic_code)
+                                         outcome.status, diagnostic_code=outcome.diagnostic_code,
+                                         runtime_summary=outcome.runtime_summary)
                 self._signals.pop(task_id, None)
             except Exception:
                 if task_id is not None:

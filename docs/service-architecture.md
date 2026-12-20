@@ -121,7 +121,8 @@ is explicitly injected. Disabled mode creates pending records only.
 The simulated executor is for local demonstrations and tests: it does
 not call a model, access source files, run tests, or perform code repair.
 Its completion is not a claim that a repair was verified. The health
-response distinguishes disabled and simulated execution modes.
+response distinguishes disabled, simulated and explicitly enabled runtime
+execution modes.
 
 When enabled, a bounded in-memory queue feeds a fixed number of asyncio
 workers. Each worker claims a pending task atomically and runs the
@@ -135,8 +136,9 @@ dequeues and skips it.
 The supported transitions are `pending → running` or `pending →
 cancelled`, `running → completed | failed | interrupted |
 cancellation_requested`, and `cancellation_requested → cancelled |
-completed | failed | interrupted`. `waiting_approval` is reserved for a
-later phase and is not entered here. Terminal tasks are never restarted.
+completed | failed | interrupted`. Approval-capable execution additionally
+uses `running → waiting_approval → running` and permits cancellation while
+waiting. Terminal tasks are never restarted.
 
 `POST /api/v1/tasks/{task_id}/cancel` cancels pending tasks immediately.
 For running tasks, it records `cancellation_requested` before setting a
@@ -155,8 +157,43 @@ thread has stopped. The simulated executor is bounded and cooperative;
 future arbitrary blocking executors may not stop within a fixed time.
 The registry and queue are process-local and are lost on restart; they do
 not provide persistence, recovery, distributed scheduling or exactly-once
-external side effects. Real coding runtime integration is deferred to
-Phase 7.6.
+external side effects.
+
+### Phase 7.6: explicitly enabled coding runtime
+
+`create_runtime_app(workspace_root, *, enabled, service_token,
+provider_factory)` opts into actual coding repair. When arguments are
+omitted, the workspace comes from `DEVAGENT_WORKSPACE_ROOT`, enablement
+requires `DEVAGENT_SERVICE_ENABLE_RUNTIME=1`, and the access token comes
+from `DEVAGENT_SERVICE_TOKEN`. Startup fails if runtime is not explicitly
+enabled or the token is missing or invalid. No project directory or home
+directory is selected implicitly as a workspace. The provider is created
+only when a model call is needed.
+
+Every `/api/v1` request in runtime mode requires `Authorization: Bearer`
+with the configured token. The token is not supported in a URL. The API
+retains local trusted-host and same-origin restrictions, and does not add
+permissive CORS. This is a trusted local, single-user boundary, not a
+production multi-tenant authentication system. Each runtime task must
+explicitly provide `allow_model_data: true`: the task, selected source and
+bounded test feedback may be sent to the configured provider. Reference
+providers used in offline tests do not demonstrate real model performance.
+
+Runtime uses one worker and independent per-task providers, approval gates
+and repair contexts. It revalidates workspace paths before execution and
+uses existing approved actions and Docker test execution. Path validation
+does not replace operating-system isolation or prevent other processes
+from changing the workspace. Cancellation and action starts are serialized:
+no new model or tool call starts once cancellation wins the boundary.
+Already started calls cannot be forcibly stopped or automatically rolled
+back. Their observed results are preserved where available; unknown side
+effects are reported as interrupted. A blocked external provider may delay
+shutdown.
+
+Runtime summaries expose bounded test counts, repair status, approval
+outcome and available usage without raw output, prompts or source. Unknown
+usage remains null. `already_passing` is distinct from a verified repair;
+only real test verification can set `repair_verified` to true.
 
 ## 8. Event Streaming
 
@@ -188,10 +225,13 @@ The default history limit is 128 events per task, the default connection
 limit is 16, and the default heartbeat interval is 10 seconds. A response
 asks proxies not to buffer, but individual proxies may ignore that header.
 
-Service lifecycle and simulated approval events are available. Model
-calls, tokens, tools and coding runtime events are not synthesized;
-their integration remains future work. Event history is in memory and
-does not survive process restart or provide durable delivery.
+Service lifecycle and approval events are available. Runtime model and
+approved tool calls also record started/completed/failed events at their
+actual execution boundaries; no event is invented for a call that did not
+start. These events do not include source, prompts, credentials or test
+output. They do not represent every internal runtime operation. Event
+history is in memory and does not survive process restart or provide
+durable delivery.
 
 ## 9. Human Approval
 
@@ -250,9 +290,23 @@ details are retrieved separately through the approval API.
 `create_approval_demo_app()` explicitly enables this simulation; the
 ordinary factory remains disabled unless an executor is injected.
 Approval records and events are in memory and not recoverable after a
-restart. This local simulation does not authorize real runtime actions:
-real integration must enforce the core ApprovalGate and add appropriate
-access control and explicit user authorization.
+restart. Simulation does not authorize real runtime actions.
+
+### Phase 7.6: runtime approval bridge
+
+The runtime bridge presents the actual core test or patch approval, its
+operation digest, and the complete bounded preview. Patch previews include
+the relative path, preview digest and full unified diff; test previews
+include the command, source digest and sandbox limits. The service consumes
+its approval once before returning the decision to the existing repair
+loop; the core `ApprovalGate` still independently checks and consumes its
+own authorization, workspace identity, fingerprints and preview digest.
+
+The patch preview filter rejects oversized or suspicious content instead
+of truncating it. It is intentionally conservative and rejects many normal
+patches containing strings or comments; it cannot recognize every possible
+secret. Use only an authorized workspace kept free of credentials. This
+local approval interface is not a substitute for production access control.
 
 ## 10. Security
 

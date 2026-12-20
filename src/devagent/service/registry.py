@@ -81,6 +81,7 @@ class TaskRegistry:
         self._records: dict[UUID, TaskRecord] = {}
         self._approvals: dict[UUID, list[ApprovalTicket]] = {}
         self._approval_signals: dict[UUID, Event] = {}
+        self._runtime_operations: dict[UUID, tuple[UUID, str, str | None]] = {}
         self._lock = Lock()
 
     def create(
@@ -127,7 +128,7 @@ class TaskRegistry:
             self._records[summary.task_id] = record
             self._approvals[summary.task_id] = []
 
-            return summary
+            return summary.model_copy(deep=True)
 
     def get(
         self,
@@ -141,7 +142,7 @@ class TaskRegistry:
             if record is None:
                 return None
 
-            return record.summary
+            return record.summary.model_copy(deep=True)
 
     def get_record(self, task_id: UUID) -> TaskRecord | None:
         """Return a snapshot without exposing a mutable stored request."""
@@ -149,7 +150,8 @@ class TaskRegistry:
             record = self._records.get(task_id)
             if record is None:
                 return None
-            return replace(record, request=record.request.model_copy(deep=True))
+            return replace(record, request=record.request.model_copy(deep=True),
+                           summary=record.summary.model_copy(deep=True))
 
     def transition(
         self,
@@ -158,6 +160,7 @@ class TaskRegistry:
         target: TaskStatus,
         *,
         diagnostic_code: str | None = None,
+        runtime_summary: dict | None = None,
     ) -> TaskSummary | None:
         """Atomically compare the current state and perform a validated transition."""
         if not isinstance(target, TaskStatus):
@@ -175,6 +178,8 @@ class TaskRegistry:
                 raise ValueError("approval must be resumed atomically")
             if target not in _TERMINAL and diagnostic_code is not None:
                 raise ValueError("diagnostic requires a terminal state")
+            if target not in _TERMINAL and runtime_summary is not None:
+                raise ValueError("runtime summary requires a terminal state")
             if current == TaskStatus.WAITING_APPROVAL and target == TaskStatus.CANCELLATION_REQUESTED:
                 self._invalidate_active_locked(task_id)
                 record = self._records[task_id]
@@ -187,6 +192,7 @@ class TaskRegistry:
                 values["finished_at"] = now
                 values["result_status"] = target.value
                 values["diagnostic_code"] = diagnostic_code
+                values["runtime_summary"] = runtime_summary
             summary = TaskSummary.model_validate(values)
             event = TaskEvent(
                 task_id=task_id,
@@ -200,7 +206,45 @@ class TaskRegistry:
             self._records[task_id] = replace(
                 record, summary=summary, events=events, latest_sequence=event.sequence,
             )
-            return summary
+            return summary.model_copy(deep=True)
+
+    def begin_runtime_operation(self, task_id: UUID, kind: str, operation: str | None = None) -> UUID | None:
+        """Commit a start boundary while cancellation is serialized by the same lock."""
+        if kind not in {"model", "tool"} or (kind == "model" and operation is not None) or (
+            kind == "tool" and operation not in {"apply_patch", "run_tests"}
+        ):
+            raise ValueError("invalid runtime operation")
+        with self._lock:
+            record = self._records.get(task_id)
+            if record is None or record.summary.status is not TaskStatus.RUNNING:
+                return None
+            token = uuid4()
+            event_type = (TaskEventType.MODEL_CALL_STARTED if kind == "model"
+                          else TaskEventType.TOOL_CALL_STARTED)
+            self._event_locked(task_id, event_type, TaskStatus.RUNNING,
+                               EventMetadata(operation=operation))
+            self._runtime_operations[token] = (task_id, kind, operation)
+            return token
+
+    def end_runtime_operation(self, task_id: UUID, token: UUID, succeeded: bool) -> None:
+        """Record one observed completion for an operation whose start was committed."""
+        if type(succeeded) is not bool:
+            raise ValueError("invalid operation result")
+        with self._lock:
+            operation = self._runtime_operations.get(token)
+            if operation is None or operation[0] != task_id:
+                raise ValueError("unknown runtime operation")
+            record = self._records[task_id]
+            _, kind, tool_name = operation
+            event_type = {
+                ("model", True): TaskEventType.MODEL_CALL_COMPLETED,
+                ("model", False): TaskEventType.MODEL_CALL_FAILED,
+                ("tool", True): TaskEventType.TOOL_CALL_COMPLETED,
+                ("tool", False): TaskEventType.TOOL_CALL_FAILED,
+            }[(kind, succeeded)]
+            self._event_locked(task_id, event_type, record.summary.status,
+                               EventMetadata(operation=tool_name))
+            del self._runtime_operations[token]
 
     def _event_locked(self, task_id, event_type, status, metadata):
         record = self._records[task_id]
@@ -320,7 +364,7 @@ class TaskRegistry:
             summary = TaskSummary.model_validate(values)
             self._records[task_id] = replace(record, summary=summary)
             self._event_locked(task_id, TaskEventType.TASK_RESUMED, TaskStatus.RUNNING, EventMetadata())
-            return summary
+            return summary.model_copy(deep=True)
 
     def abort_waiting(self, task_id):
         with self._lock:
@@ -334,7 +378,7 @@ class TaskRegistry:
             summary = TaskSummary.model_validate(values)
             self._records[task_id] = replace(record, summary=summary)
             self._event_locked(task_id, TaskEventType.TASK_RESUMED, TaskStatus.RUNNING, EventMetadata())
-            return summary
+            return summary.model_copy(deep=True)
 
     def events_after(self, task_id: UUID, after: int = 0) -> EventSnapshot | None:
         """Return a consistent, immutable snapshot of retained task events."""
@@ -356,6 +400,6 @@ class TaskRegistry:
         with self._lock:
 
             return [
-                record.summary
+                record.summary.model_copy(deep=True)
                 for record in self._records.values()
             ]
