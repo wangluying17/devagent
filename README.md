@@ -1,412 +1,222 @@
 # DevAgent
 
-An extensible agent runtime for autonomous task execution,
-powered by MCP, dynamic skills, and a custom agent harness.
+An extensible agent runtime for bounded task execution, with a coding agent,
+workspace tools, a local web dashboard and human approval for sensitive actions.
 
 [![CI](https://github.com/wangluying17/devagent/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/wangluying17/devagent/actions/workflows/ci.yml)
 
-## Overview
+## Project Overview
 
-DevAgent is an open-source agent execution framework that
-separates model inference, task orchestration, tool execution,
-context management, and domain-specific skills.
+DevAgent separates model inference, agent execution, tools, context management
+and application workflows. Its custom runtime supports read-only source and
+career analysis, while the coding agent can propose bounded Python repairs for
+human review and Docker-based verification. Version 0.7.0 adds a local service
+and dashboard for observing and approving tasks.
 
-The project aims to provide reusable infrastructure for
-multiple agent applications, including:
+The service is designed for a trusted, local, single-user environment. Its
+simulated mode does not call a model or repair code; real runtime execution is
+explicitly enabled and requires authorization and data-sharing consent.
 
-- Coding Agent: software engineering automation
-- Career Agent: job matching and application assistance
+## Key Features
 
-Both applications support read-only analysis through a
-shared agent runtime. The coding agent also supports
-bounded, approval-gated Python repair.
+- **Agent runtime:** a custom multi-step loop, interchangeable provider interface,
+  structured function calling, execution limits and failure diagnostics.
+- **Tools and skills:** local and MCP filesystem tools, tool discovery and
+  allowlists, and dynamic `SKILL.md`-based routing and activation.
+- **Context engineering:** AST-aware indexing, BM25, optional embeddings and
+  hybrid retrieval; estimated token budgets, history compression, evidence
+  eviction and a separate finalization context.
+- **Persistent execution:** opt-in SQLite sessions, event logs, integrity-checked
+  checkpoints, fencing and recovery at supported execution boundaries.
+- **Coding agent:** structured source proposals, deterministic diffs, strict
+  patch validation, explicit approvals and Docker sandbox test verification.
+- **Multi-agent orchestration:** sequential planner, coder, reviewer and tester
+  roles with a shared model-call budget; separate read-only parallel scheduling.
+- **Local service:** FastAPI task management, bounded background execution,
+  approval APIs and server-sent events (SSE), with a React dashboard.
 
-## Features
-
-### Core Agent Runtime
-
-- Provider-independent model interface
-- DeepSeek API integration
-- Custom autonomous multi-step execution loop
-- Function calling and structured tool feedback
-- Configurable execution budgets
-- Tool execution history
-- Dependency injection and protocol-based abstraction
-
-### MCP Integration
-
-- Custom filesystem MCP server
-- Reusable configuration-driven MCP client
-- Standard stdio communication
-- Dynamic tool discovery and pagination
-- Connection lifecycle management
-- Request timeout configuration
-
-### Unified Tool Execution
-
-- Local and MCP tool adapters
-- MCP-to-function-calling schema transformation
-- Namespaced tool registration
-- Tool collision detection
-- Explicit tool allowlists
-- Pydantic and JSON Schema validation
-- Synchronous-to-asynchronous thread bridging
-- Structured tool result normalization
-
-### Dynamic Skills Engine
-
-- SKILL.md-based skill definitions
-- YAML metadata validation
-- Dynamic skill discovery
-- Progressive disclosure of skill instructions
-- Multilingual keyword-based routing
-- Explicit and automatic skill activation
-- Ambiguous routing fallback
-
-### Agent Harness
-
-- Unified task orchestration
-- System prompt composition
-- Local and MCP execution modes
-- Shared coding and career analysis workflows
-- Task-level resource lifecycle management
-
-### Context Engineering
-
-- AST-based repository indexing and code-aware BM25 retrieval
-- Optional embedding retrieval and hybrid retrieval using reciprocal rank fusion (RRF)
-- Estimated context budgets, history compression, and dynamic evidence eviction
-- Independent finalization context with range-aware deduplication and coverage-aware selection
-- Graceful bounded file-range reads with continuation metadata
-- Execution-failure diagnostics, partial metrics, and actual API usage tracking when available
-
-## Architecture
+## System Architecture
 
 ```mermaid
 flowchart TD
-    U[User Task] --> CLI[CLI]
-    CLI --> H[Agent Harness]
-    H --> S[Skills Engine]
-    S --> D[Skill Discovery]
-    D --> R[Skill Routing]
-    R --> ACT[Skill Activation]
-    ACT --> P[Prompt Composition]
-    P --> CE[Context Engine]
-    CE --> A[Agent Runtime]
-    H --> A
-    A <--> L[Model Provider]
-    A <--> T[Unified Tool Adapter]
-    T --> LT[Local Tools]
-    T --> MC[MCP Client]
-    MC <--> MS[MCP Server]
-    LT --> W[Workspace]
-    MS --> W
+    User[User] --> CLI[CLI]
+    User --> UI[React Dashboard]
+    UI --> API[FastAPI Service]
+    API --> Queue[Task Manager and SSE]
+    Queue --> Approvals[Human Approval API]
+    Queue --> Coding[Coding Workflow]
+    CLI --> Harness[Agent Harness]
+    CLI --> Coding
+    Harness --> Skills[Dynamic Skills]
+    Harness --> Context[Retrieval and Context Budget]
+    Harness --> Runtime[Agent Runtime]
+    Context --> Runtime
+    Runtime <--> Provider[Model Provider]
+    Runtime <--> Tools[Local or MCP Tools]
+    Runtime -. opt-in .-> State[SQLite State and Checkpoints]
+    Coding --> Provider
+    Coding --> Approvals
+    Coding --> Sandbox[Docker Test Sandbox]
+    Tools --> Workspace[Workspace]
+    Coding --> Workspace
 ```
+
+The approval API shown above applies to service-driven coding tasks. The CLI
+uses its own interactive approval flow. Persistent execution is available for
+supported read-only runtime tools, not for the coding workflow.
 
 ## Installation
 
 Requirements:
 
-- Python 3.11 or later
-- A DeepSeek API key for real model execution
+- Python 3.11 or later.
+- Docker for coding-agent sandbox execution and the containerized demo.
+- Node.js 22.18 or later within the 22.x series and npm 11.21.2 to build the
+  dashboard locally.
+- A configured DeepSeek API key for real model calls; offline tests and the
+  simulated service do not require one.
 
 ```bash
 git clone https://github.com/wangluying17/devagent.git
 cd devagent
-
 python3 -m venv .venv
 source .venv/bin/activate
-
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev,service]"
 ```
 
-Embedding and hybrid retrieval additionally require the optional semantic
-dependencies: `python -m pip install -e ".[dev,semantic]"`. They use the
-pinned `intfloat/multilingual-e5-small` model revision in
-`src/devagent/context/embeddings.py`. The first use may download model files;
-for offline operation, pre-populate the Hugging Face cache and set
-`HF_HUB_OFFLINE=1`. Missing dependencies or an incomplete cache prevent
-semantic modes from running offline. BM25 and budget-only do not load this model.
-
-## Configuration
+For embedding and hybrid retrieval, install the optional semantic dependencies:
 
 ```bash
-cp .env.example .env
+python -m pip install -e ".[dev,service,semantic]"
 ```
 
-Configure your DeepSeek API key in `.env`.
+The pinned embedding model may be downloaded on first use. For offline use,
+pre-populate the Hugging Face cache and set `HF_HUB_OFFLINE=1`. BM25 and
+budget-only modes do not load the embedding model.
 
-Never commit API keys, private credentials, or personal data.
-## Persistent Execution and Recovery
+To configure real model execution, copy `.env.example` to `.env` and set the
+DeepSeek API key, or supply `DEEPSEEK_API_KEY` through the environment. Keep
+credentials and private data out of version control.
 
-DevAgent v0.4.0 introduces an opt-in persistent execution
-runtime with SQLite-backed state management and
-checkpoint-based task recovery.
-
-### Core capabilities
-
-- Persistent sessions and execution runs
-- Explicit execution state machine
-- Transactional event logging
-- Integrity-checked execution checkpoints
-- Model and tool invocation tracking
-- Preservation of model-round budgets and token usage
-- Lease renewal and database-level fencing
-- Approval-based ownership takeover
-- Recovery from supported execution boundaries
-- Session inspection and committed answer retrieval
-
-Previously committed model responses and tool results
-are restored rather than automatically replayed.
-
-Unknown external operation outcomes require manual
-reconciliation.
-
-### Persistent execution
-
-```bash
-devagent state run "Find the bug in calculator.py" \
-  --workspace examples/calculator \
-  --state-db "$HOME/.devagent/state.db" \
-  --allow-sensitive \
-  --mcp \
-  --retrieval bm25 \
-  --token-budget 12000 \
-  --skill bug-fixer
-```
-
-### Session and run management
-
-```bash
-devagent state sessions \
-  --state-db "$HOME/.devagent/state.db"
-
-devagent state runs SESSION_ID \
-  --state-db "$HOME/.devagent/state.db"
-
-devagent state inspect RUN_ID \
-  --state-db "$HOME/.devagent/state.db"
-
-devagent state answer RUN_ID \
-  --state-db "$HOME/.devagent/state.db"
-```
-
-### Approved recovery
-
-```bash
-devagent state resume RUN_ID \
-  --state-db "$HOME/.devagent/state.db" \
-  --approval-file /path/to/approval.json \
-  --allow-sensitive
-```
-
-Recovery validates the execution history, checkpoint,
-configuration, workspace, ownership and remaining
-model-round budget before continuing.
-
-See [Persistent CLI](docs/cli-persistence.md) for
-approval requirements and usage instructions.
-
-### Reliability evaluation
-
-The recovery engine is evaluated using:
-
-- Transaction rollback tests
-- Independent subprocess termination
-- Concurrent ownership takeover
-- Stale owner and approval rejection
-- Checkpoint integrity validation
-- Recovery-plan inspection benchmarks
-- Offline runtime resumption tests
-
-See [Recovery Evaluation](docs/evaluation/recovery-baseline.md).
-
-### Safety boundaries
-
-Persistence is explicitly opt-in.
-
-Local execution databases are not encrypted by DevAgent.
-
-Database fencing does not stop external processes or
-guarantee exactly-once external execution.
-
-Recovery approval relies on trusted operator attestations.
-
-The persistent runtime currently supports read-only
-filesystem tools.
-
-Session grouping does not automatically provide
-cross-task semantic memory.
-
-## 持久化执行与断点恢复
-
-v0.4.0 引入基于 SQLite 的持久化执行框架，支持
-Session、Run、Event 和 Checkpoint 管理。
-
-系统通过事务、版本 CAS、租约和 Fencing Epoch
-实现数据库层面的并发控制与执行所有权管理。
-
-任务在符合恢复条件的执行边界中断后，可以复用
-已提交的模型响应和工具结果，并保留剩余执行预算。
-
-未知外部操作结果不会被自动重试，而是要求人工核对。
-
-持久化功能默认关闭，需要用户显式授权。
 ## Quick Start
 
-Run the following commands from the DevAgent repository root.
-
-### List Available Skills
+List skills without a model call:
 
 ```bash
 devagent --list-skills
 ```
 
-### Local Tool Execution
+Run a read-only analysis from the repository root. This command uses the
+configured model API:
 
 ```bash
-devagent "Find arithmetic bugs" --workspace examples/calculator
-```
-
-This baseline uses neither retrieval nor an explicit context budget during
-ordinary rounds. All examples executing a task use the model API.
-
-### Context modes
-
-Run from the repository root; all examples after baseline enable a 12,000-token
-estimated total budget including 2,048 reserved output tokens:
-
-```bash
-# baseline
 devagent "Review calculator arithmetic" --workspace examples/calculator
-
-# budget-only
-devagent "Review calculator arithmetic" --workspace examples/calculator --token-budget 12000
-
-# bm25
-devagent "Review calculator arithmetic" --workspace examples/calculator --retrieval bm25 --token-budget 12000
-
-# embedding (requires semantic dependencies and model cache)
-devagent "Review calculator arithmetic" --workspace examples/calculator --retrieval embedding --token-budget 12000
-
-# hybrid (requires semantic dependencies and model cache)
-devagent "Review calculator arithmetic" --workspace examples/calculator --retrieval hybrid --token-budget 12000
-
-# mcp, explicit skill and hybrid retrieval
-devagent "Review calculator arithmetic" --workspace examples/calculator --mcp --skill code-reviewer --retrieval hybrid --token-budget 12000
 ```
 
-The final model round uses a budgeted independent context even in baseline
-mode. Budgets are estimates, not measured API usage or billing limits.
-
-### MCP Tool Execution
+Add MCP tools, BM25 retrieval and an estimated context budget:
 
 ```bash
-devagent "Inspect source code" --workspace examples/calculator --mcp
+devagent "Review calculator arithmetic" --workspace examples/calculator \
+  --mcp --skill code-reviewer --retrieval bm25 --token-budget 12000
 ```
 
-### Explicit Skill Activation
+## CLI Usage
 
 ```bash
-devagent "Find arithmetic bugs" \
-  --workspace examples/calculator \
-  --skill code-reviewer
+devagent --help
+devagent repair --help
+devagent state --help
 ```
 
-### Automatic Skill Selection
+The default analysis baseline has no retrieval or explicit budget in ordinary
+rounds. `--token-budget 12000` enables an estimated total budget that includes
+2,048 reserved output tokens. Available retrieval modes are `none`, `bm25`,
+`embedding` and `hybrid`; embedding and hybrid require the semantic extra and
+model files. Even baseline execution uses a budgeted finalization context.
+Token budgets are estimates, not API billing limits.
 
-```bash
-devagent "Review code and find bugs" \
-  --workspace examples/calculator \
-  --mcp \
-  --auto-skill
-```
-
-### Career Analysis
+Use `--skill NAME` for explicit selection or `--auto-skill` for automatic
+routing. The built-in skills are `code-reviewer`, `bug-fixer` and `job-matcher`.
+For example, the following career analysis uses fictional sample data:
 
 ```bash
 devagent "Analyze resume and job description matching" \
-  --workspace examples/career \
-  --mcp \
-  --auto-skill
+  --workspace examples/career --mcp --auto-skill
 ```
 
-The career example uses fictional candidate profiles and
-job descriptions.
+### Persistent execution and recovery
 
-## Local Service Dashboard
-
-The Compose demo builds the dashboard and starts a simulated service on
-`http://127.0.0.1:8000`. It does not call a model, apply a real patch, or
-run tests. Approvals in the demo are simulated and require explicit input.
+Persistence is opt-in and may store prompts, task data and tool results in an
+unencrypted local database. This mode supports the existing read-only tools.
 
 ```bash
-docker compose --env-file /dev/null -f compose.demo.yml up --build -d
-docker compose --env-file /dev/null -f compose.demo.yml down
+devagent state run "Find the bug in calculator.py" \
+  --workspace examples/calculator \
+  --state-db "$HOME/.devagent/state.db" \
+  --allow-sensitive --mcp --retrieval bm25 --token-budget 12000 \
+  --skill bug-fixer
+
+devagent state sessions --state-db "$HOME/.devagent/state.db"
+devagent state runs SESSION_ID --state-db "$HOME/.devagent/state.db"
+devagent state inspect RUN_ID --state-db "$HOME/.devagent/state.db"
+devagent state answer RUN_ID --state-db "$HOME/.devagent/state.db"
+devagent state resume RUN_ID --state-db "$HOME/.devagent/state.db" \
+  --approval-file /path/to/approval.json --allow-sensitive
 ```
 
-If Docker Hub is unreachable, build with the official AWS Public ECR copies
-of the same base images, then start the built demo:
+Recovery checks the checkpoint, execution history, configuration, workspace,
+ownership and remaining model-round budget. Unknown external operation outcomes
+require manual reconciliation. See the [persistent CLI guide](docs/cli-persistence.md).
+
+## Autonomous Coding Agent
+
+The coding agent accepts editable-file boundaries, obtains a model proposal,
+validates and previews the patch, and requests human approval before applying
+it or executing sandbox tests. Structured source proposals are the default;
+`--proposal-format diff` selects the original unified-diff mode. A valid model
+proposal or a successful process exit alone does not establish a verified fix.
+
+Build the independently versioned local test image:
 
 ```bash
-docker compose --env-file /dev/null -f compose.demo.yml build \
-  --build-arg NODE_BASE_IMAGE=public.ecr.aws/docker/library/node:22-bookworm-slim \
-  --build-arg PYTHON_BASE_IMAGE=public.ecr.aws/docker/library/python:3.11-slim
-docker compose --env-file /dev/null -f compose.demo.yml up -d --wait --wait-timeout 90
+docker build --pull=false -t devagent-pytest:0.1.0 docker/pytest
 ```
 
-The demo container runs as a non-root user, with a read-only root filesystem,
-bounded resources and no host Docker socket or real workspace mount. Task,
-approval and event state is held in memory and is lost on restart.
-
-Evaluate the simulated approval, denial and cancellation workflows through
-the ASGI API after building the frontend and installing the service extra:
+Then run an interactive repair task:
 
 ```bash
-python scripts/eval_service.py --trials 10 --web-dist web/dist \
-  --output-dir /tmp/devagent-service-evaluation
+devagent repair "Fix the incorrect addition function" \
+  --workspace ./calculator --editable calculator.py --max-attempts 3
 ```
 
-The output directory must not already exist. Each scenario in each trial uses
-a fresh temporary workspace and service instance. `results.csv` records each
-trial, including failures; `summary.json` reports simulated workflow counts,
-success rate and latency statistics. Latency statistics use successful
-samples only, and P95 uses the nearest-rank method. These are local ASGI
-measurements: creation spans the task POST, and workflow spans that POST
-through terminal-state polling, excluding subsequent SSE verification. They
-are not network, browser rendering or model repair latencies.
-Simulation success does not establish a real code repair or test result.
+Repair tasks may send selected source and test feedback to the configured model
+provider. See the [coding-agent architecture](docs/coding-agent-architecture.md)
+and [benchmark methodology](docs/evaluation/coding-agent-benchmark.md).
 
-### Service Workflow Evaluation
+## Multi-Agent Orchestration
 
-The service layer was evaluated using 30 isolated simulated ASGI workflows,
-covering approval, rejection and task cancellation.
-
-| Metric | Result |
-| --- | ---: |
-| Workflow success rate | 100% (30/30) |
-| Mean task creation latency | 1.072 ms |
-| P95 task creation latency | 1.343 ms |
-| Mean workflow latency | 3.788 ms |
-| P95 workflow latency | 5.253 ms |
-| Source integrity | 100% (30/30) |
-| SSE replay correctness | 100% (30/30) |
-
-Each scenario was evaluated across 10 independent trials. These measurements
-represent local simulated ASGI execution without external LLM calls or human
-waiting time. They do not represent real code repair latency or production
-network performance. Source integrity checks compare the synthetic
-`calculator.py` file before and after each workflow.
-
-### Run the real runtime locally
-
-To run the dashboard with the real coding runtime locally, install the
-service extra, build the frontend with Node.js 22.18 or later in the 22.x
-series and npm 11.21.2, and use a dedicated workspace outside the service
-source and dashboard directories:
+`single` is the default repair strategy. The `multi` strategy runs planner,
+coder, reviewer and tester roles sequentially, with a shared model-call limit:
 
 ```bash
-python -m pip install -e ".[service]"
+devagent repair "Fix the addition bug" --workspace ./my-project \
+  --editable calculator.py --strategy multi --max-attempts 3 \
+  --max-model-calls 10 --json
+```
+
+Human approval and real test results remain authoritative. The separate
+read-only parallel scheduler is not the coding workflow. A model-call limit
+is not a fixed token or cost limit. See the
+[multi-agent architecture](docs/multi-agent-architecture.md).
+
+## Web Dashboard
+
+The React dashboard displays task status and SSE events and provides explicit
+approval and cancellation controls. To run the real coding runtime in one local
+process, build the frontend and configure a dedicated workspace outside the
+service source and dashboard build directories:
+
+```bash
 cd web
 npm ci --include=optional
 npm run build
@@ -419,208 +229,174 @@ python -m devagent.service.deployment --mode runtime
 ```
 
 Enter a strong token of at least 32 non-space printable ASCII characters at the
-`read` prompt. Runtime requests under `/api/v1` require this Bearer Token;
-the dashboard keeps it in memory and sends it in the Authorization header.
-Do not place the token in a URL or commit it to the repository. The user
-must also explicitly consent to sending task text, selected source and
-bounded test feedback to the configured provider. Approved writes and
-Docker test execution still require individual human approvals.
+`read` prompt, then open `http://127.0.0.1:8000`. Runtime `/api/v1` requests
+require the Bearer Token; the dashboard keeps it in runtime memory. Real tasks
+also require explicit consent to send task text, selected source and bounded
+test feedback to the configured provider. Writes and test execution still
+require individual human approvals.
 
-The service is intended for trusted local, single-user use, not production
-multi-tenant deployment. Loopback binding, Origin checks and workspace path
-checks do not provide operating-system isolation or prevent other local
-processes from modifying files. Keep the workspace free of credentials:
-the conservative approval-preview filter cannot recognize every secret.
-Real runtime operations cannot be automatically rolled back or forcibly
-cancelled after they start. See [Service Architecture](docs/service-architecture.md).
+The service exposes disabled, simulated and explicitly enabled runtime modes.
+Its in-memory tasks, approvals and event history do not survive a restart.
+See the [service architecture](docs/service-architecture.md).
 
-## Autonomous Coding Repair
+## Docker Deployment
 
-DevAgent supports bounded Python code repair with
-structured model proposals, deterministic patch
-generation, explicit human approval, isolated Docker
-test execution, and regression verification.
-
-Build the local sandbox image:
+Start the simulated dashboard and stop it when finished:
 
 ```bash
-docker build --pull=false \
-  -t devagent-pytest:0.1.0 docker/pytest
+docker compose --env-file /dev/null -f compose.demo.yml up --build -d
+docker compose --env-file /dev/null -f compose.demo.yml down
 ```
 
-Run a repair task:
+The demo listens on `http://127.0.0.1:8000`, uses a non-root container and a
+read-only root filesystem, and does not call a model, modify real source or run
+real tests. Its approvals demonstrate the workflow and require explicit input.
+No Docker socket, real workspace or model credentials are mounted.
+
+If Docker Hub is unreachable, the base images can be selected from the official
+AWS Public ECR Docker Library copies:
 
 ```bash
-devagent repair "Fix the incorrect addition function" \
-  --workspace ./calculator \
-  --editable calculator.py \
-  --max-attempts 3
+docker compose --env-file /dev/null -f compose.demo.yml build \
+  --build-arg NODE_BASE_IMAGE=public.ecr.aws/docker/library/node:22-bookworm-slim \
+  --build-arg PYTHON_BASE_IMAGE=public.ecr.aws/docker/library/python:3.11-slim
+docker compose --env-file /dev/null -f compose.demo.yml up -d --wait --wait-timeout 90
 ```
 
-Structured source proposals are used by default.
-The original unified diff proposal format remains
-available through `--proposal-format diff`.
+## Evaluation Results
 
-The default repair strategy is `single`. To use the
-multi-agent coding workflow with a shared model call limit:
+### Service workflow evaluation
+
+A local simulated ASGI evaluation ran 10 isolated trials for each of the approve,
+deny and cancel scenarios. The summary and per-scenario results were:
+
+| Metric | Result |
+| --- | ---: |
+| Mode | simulated ASGI |
+| Total / passed / failed | 30 / 30 / 0 |
+| Workflow success rate | 100% (30/30) |
+| Task creation latency, mean / P50 / P95 | 1.072 / 1.046 / 1.343 ms |
+| Workflow latency, mean / P50 / P95 | 3.788 / 3.436 / 5.253 ms |
+| Source integrity | 30/30 |
+| SSE replay correctness | 30/30 |
+
+| Scenario | Passed | Mean workflow latency | P95 workflow latency |
+| --- | ---: | ---: | ---: |
+| Approve | 10/10 | 4.863 ms | 5.837 ms |
+| Deny | 10/10 | 3.427 ms | 3.749 ms |
+| Cancel | 10/10 | 3.074 ms | 3.302 ms |
+
+These are local simulated ASGI measurements. They exclude real LLM inference,
+network transfer, browser rendering and human waiting time. Source integrity
+checks compare the synthetic `calculator.py` before and after each trial. A
+simulated workflow success is not a verified code repair. Latency distributions
+use successful samples only; P95 uses the nearest-rank method.
+
+To reproduce the evaluation after building `web/dist`:
 
 ```bash
-devagent repair "Fix the addition bug" --workspace ./my-project --editable calculator.py --strategy multi --max-attempts 3 --max-model-calls 10 --json
+python scripts/eval_service.py --trials 10 --web-dist web/dist \
+  --output-dir /tmp/devagent-service-evaluation
 ```
 
-The coding workflow coordinates planner, coder, reviewer and
-tester roles sequentially. This is distinct from the separate
-read-only parallel task scheduler. Workspace writes and test
-execution still require human approval; model review and tester
-analysis do not replace approval or real test results.
+The output directory must not already exist. `results.csv` records individual
+trials, including failures, and `summary.json` contains counts and latency
+statistics. Creation latency measures the task POST; workflow latency runs from
+that POST through terminal-state polling and excludes subsequent SSE checks.
 
-The model call limit bounds shared provider calls, not API token
-usage or monetary cost. Multi-agent tasks do not currently support
-persistent recovery, automatic rollback or forced cancellation
-of external calls.
+### Earlier evaluations
 
-In the small synthetic six-task comparison, both single-agent and
-multi-agent workflows have verified repairs for all six tasks
-across the original and follow-up experiments. The original
-approval denial remains recorded separately. Multi-agent
-coordination incurred greater overhead, and the results do not
-establish an accuracy advantage. See the
-[comparison report](docs/evaluation/multi-agent-benchmark.md).
+- **Retrieval:** on a frozen six-query benchmark, hybrid retrieval achieved
+  Hit@3 83.33% and MRR@3 0.5278; the Chinese query missed in all evaluated
+  modes. See the [retrieval report](docs/evaluation/retrieval-baseline.md).
+- **Coding repair:** the final structured-proposal run independently verified
+  6/6 synthetic tasks. This small result does not establish performance on
+  arbitrary repositories. See the [coding benchmark](docs/evaluation/coding-agent-benchmark.md).
+- **Multi-agent:** both single- and multi-agent workflows have verified results
+  for all six synthetic tasks across original and follow-up experiments. The
+  original approval denial remains recorded; the results do not establish a
+  multi-agent accuracy advantage. See the [comparison](docs/evaluation/multi-agent-benchmark.md).
+- **Context:** an offline same-order MCP replay increased selected source-line
+  coverage from 174/348 to 264/348. This is an evidence-selection measurement,
+  not a model accuracy guarantee. See the [end-to-end report](docs/evaluation/agent-end-to-end.md).
 
-### Coding Agent benchmark
+## Security Model
 
-In the final six-task synthetic Python benchmark,
-the structured proposal approach achieved:
+- Workspace access, tool allowlists and structured arguments constrain agent
+  operations. Only load trusted skills and connect to trusted MCP servers.
+- Coding patches and sandbox tests require explicit human approval. Approval
+  previews cannot be assumed to recognize every secret; keep credentials out
+  of the workspace.
+- The real service requires explicit runtime enablement, a Bearer Token and
+  model-data consent. Origin and Host checks are browser-boundary protections,
+  not a replacement for authentication.
+- The demo binds to loopback and runs as non-root with a read-only root
+  filesystem. The coding sandbox uses restricted containers; neither is a
+  guarantee of complete isolation from a hostile local user or host.
+- SQLite persistence is opt-in and unencrypted. Database fencing does not
+  guarantee exactly-once external operations or stop external processes.
 
-- 6/6 independently verified repairs.
-- No detected regressions.
-- One model proposal per task.
-- 43.36% fewer API tokens than the diff-with-retry approach.
-
-The benchmark is small and does not establish repair
-performance on arbitrary software repositories.
-
-Human approval is required before patch application
-and sandbox execution. Repair tasks may send selected
-source code and test feedback to the configured model
-provider.
-
-See [Coding Agent Benchmark](docs/evaluation/coding-agent-benchmark.md)
-for the full evaluation methodology and limitations.
-
-## Built-in Skills
-
-| Skill | Purpose |
-| --- | --- |
-| code-reviewer | Evidence-based source code review |
-| bug-fixer | Defect diagnosis and repair recommendations |
-| job-matcher | Candidate-to-job matching analysis |
-
-New skills can be added by creating a skill directory
-containing a valid SKILL.md file.
+See the [service threat model](docs/service-architecture.md) and
+[coding-agent security details](docs/coding-agent-architecture.md).
 
 ## Project Structure
 
 ```text
 devagent/
-├── .github/workflows/
-├── docker/
-├── docs/
-├── examples/
-│   ├── calculator/
-│   └── career/
-├── scripts/
-├── skills/
+├── .github/workflows/       # CI
+├── docker/                  # demo service and test sandbox images
+├── docs/                    # architecture and evaluation reports
+├── examples/                # calculator and fictional career examples
+├── scripts/                 # evaluations and smoke tests
+├── skills/                  # built-in SKILL.md definitions
 ├── src/devagent/
-│   ├── coding/
-│   ├── context/
-│   ├── mcp/
-│   │   ├── servers/
-│   │   ├── adapter.py
-│   │   └── client.py
-│   ├── memory/
-│   ├── orchestration/
-│   ├── providers/
-│   ├── runtime/
-│   │   ├── harness.py
-│   │   └── loop.py
-│   ├── service/
-│   ├── skills/
-│   ├── tools/
-│   ├── cli.py
-│   └── config.py
+│   ├── coding/              # repair, approvals and sandbox integration
+│   ├── context/             # retrieval, budgets and finalization
+│   ├── mcp/                 # MCP client, adapter and filesystem server
+│   ├── memory/              # persistent state and checkpoints
+│   ├── orchestration/       # multi-agent workflows
+│   ├── providers/           # model provider interfaces
+│   ├── runtime/             # agent loop and harness
+│   ├── service/             # API, task management and events
+│   ├── skills/              # discovery and routing
+│   └── tools/               # tool execution
 ├── tests/
-├── web/
+├── web/                     # React dashboard
+├── compose.demo.yml
 └── pyproject.toml
 ```
+
+## Limitations
+
+- The service is for trusted local single-user use, not production-grade
+  multi-tenant isolation. In-memory service state is lost on restart.
+- Real runtime calls cannot always be forcibly cancelled once started, and
+  approved changes are not automatically rolled back.
+- Persistent recovery supports specified read-only execution boundaries;
+  uncertain external side effects are not automatically replayed, and session
+  grouping does not automatically inject cross-task semantic memory.
+- Coding repair is limited to authorized Python source and requires review;
+  deterministic diffs and sandbox tests cannot establish universal correctness.
+- Multi-agent coding workflows are sequential and do not have persistent
+  recovery. Evaluation samples are small and are not general performance claims.
+- Context budgets are estimates, and retrieved evidence may be incomplete or
+  misinterpreted. The skill selector uses deterministic keyword matching.
 
 ## Testing
 
 ```bash
-python -m pytest -v
+python -m pytest -q
+python -m compileall -q src scripts tests
 python -m pip check
+cd web && npm test && npm run build && npm run lint
 ```
 
-Automated tests use deterministic model responses and
-fake embeddings alongside real local MCP communication without requiring
-LLM API keys or model downloads.
-
-## Evaluation snapshot
-
-The frozen retrieval benchmark contains 26 files, 128 chunks and six queries:
-BM25 achieved Hit@3 66.67% / MRR@3 0.4444, embedding 66.67% / 0.4722,
-and hybrid 83.33% / 0.5278. The Chinese query missed in all three modes.
-These small-sample measurements are not a general retrieval guarantee.
-The synthetic history-compression experiment reduced cumulative estimated
-input from 74,555 to 29,919 tokens (59.87%); estimates are not API billing.
-The frozen context-selection experiment reduced mean estimated input by 26.95%.
-An offline same-order MCP replay increased source-line coverage from 174/348
-to 264/348. One later Runtime run reported estimated cumulative input of
-112,052 before and 70,763 after context management (36.85% lower); this is
-not a measurement of API cost savings. Its answer still omitted an early
-termination mechanism, so it does not establish complete task accuracy.
-See the [retrieval report](docs/evaluation/retrieval-baseline.md),
-[compression report](docs/evaluation/context-compression.md), and
-[end-to-end report](docs/evaluation/agent-end-to-end.md) for methodology and limitations.
-
-## Continuous Integration
-
-GitHub Actions runs dependency checks, syntax checks,
-automated tests, and local smoke tests on macOS and Ubuntu
-with Python 3.11. Separate Ubuntu jobs test, build and lint the
-frontend and run the simulated Docker service smoke checks.
-
-## Security and Limitations
-
-- Workspace-restricted read-only filesystem tools.
-- Explicit MCP tool allowlists.
-- Structured tool argument validation.
-- Trusted local skill directories.
-- No automatic external submissions.
-- Coding repair and sandbox execution require explicit human approval.
-- Persistent execution and checkpoint recovery are opt-in.
-
-Current filesystem restrictions are application-level
-controls rather than operating-system-level isolation.
-
-Only launch trusted MCP servers and load reviewed skills.
-Do not use an untrusted repository as a skill directory.
-
-The current skill selector uses deterministic keyword
-matching rather than semantic retrieval.
-
-## Roadmap
-
-- [x] Phase 0: Project Initialization
-- [x] Phase 1: Core Agent Runtime
-- [x] Phase 2: MCP and Dynamic Skills
-- [x] Phase 3: Context Engineering
-- [x] Phase 4: Persistent Execution and Checkpoint Recovery
-- [x] Phase 5: Coding Agent
-- [x] Phase 6: Multi-Agent Orchestration
-- [x] Phase 7: Local Service, Dashboard and Workflow Evaluation
-- [ ] v0.7.0 Release
+Docker integration tests can be enabled with
+`DEVAGENT_DOCKER_INTEGRATION=1 python -m pytest -q` when Docker and the test
+image are available. GitHub Actions runs Python tests on Ubuntu and macOS,
+frontend checks and an isolated simulated Docker Demo smoke job without real
+model credentials or interactive approvals.
 
 ## License
 
-MIT License
+[MIT](LICENSE)
