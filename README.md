@@ -359,9 +359,51 @@ The demo container runs as a non-root user, with a read-only root filesystem,
 bounded resources and no host Docker socket or real workspace mount. Task,
 approval and event state is held in memory and is lost on restart.
 
+Evaluate the simulated approval, denial and cancellation workflows through
+the ASGI API after building the frontend and installing the service extra:
+
+```bash
+python scripts/eval_service.py --trials 10 --web-dist web/dist \
+  --output-dir /tmp/devagent-service-evaluation
+```
+
+The output directory must not already exist. Each scenario in each trial uses
+a fresh temporary workspace and service instance. `results.csv` records each
+trial, including failures; `summary.json` reports simulated workflow counts,
+success rate and latency statistics. Latency statistics use successful
+samples only, and P95 uses the nearest-rank method. These are local ASGI
+measurements: creation spans the task POST, and workflow spans that POST
+through terminal-state polling, excluding subsequent SSE verification. They
+are not network, browser rendering or model repair latencies.
+Simulation success does not establish a real code repair or test result.
+
+### Service Workflow Evaluation
+
+The service layer was evaluated using 30 isolated simulated ASGI workflows,
+covering approval, rejection and task cancellation.
+
+| Metric | Result |
+| --- | ---: |
+| Workflow success rate | 100% (30/30) |
+| Mean task creation latency | 1.072 ms |
+| P95 task creation latency | 1.343 ms |
+| Mean workflow latency | 3.788 ms |
+| P95 workflow latency | 5.253 ms |
+| Source integrity | 100% (30/30) |
+| SSE replay correctness | 100% (30/30) |
+
+Each scenario was evaluated across 10 independent trials. These measurements
+represent local simulated ASGI execution without external LLM calls or human
+waiting time. They do not represent real code repair latency or production
+network performance. Source integrity checks compare the synthetic
+`calculator.py` file before and after each workflow.
+
+### Run the real runtime locally
+
 To run the dashboard with the real coding runtime locally, install the
-service extra, build the frontend with Node.js 22 and npm 11.21.2, and use
-a dedicated workspace outside the service source and dashboard directories:
+service extra, build the frontend with Node.js 22.18 or later in the 22.x
+series and npm 11.21.2, and use a dedicated workspace outside the service
+source and dashboard directories:
 
 ```bash
 python -m pip install -e ".[service]"
@@ -482,6 +524,7 @@ containing a valid SKILL.md file.
 ```text
 devagent/
 ├── .github/workflows/
+├── docker/
 ├── docs/
 ├── examples/
 │   ├── calculator/
@@ -489,20 +532,25 @@ devagent/
 ├── scripts/
 ├── skills/
 ├── src/devagent/
+│   ├── coding/
 │   ├── context/
 │   ├── mcp/
 │   │   ├── servers/
 │   │   ├── adapter.py
 │   │   └── client.py
+│   ├── memory/
+│   ├── orchestration/
 │   ├── providers/
 │   ├── runtime/
 │   │   ├── harness.py
 │   │   └── loop.py
+│   ├── service/
 │   ├── skills/
 │   ├── tools/
 │   ├── cli.py
 │   └── config.py
 ├── tests/
+├── web/
 └── pyproject.toml
 ```
 
@@ -539,7 +587,8 @@ See the [retrieval report](docs/evaluation/retrieval-baseline.md),
 
 GitHub Actions runs dependency checks, syntax checks,
 automated tests, and local smoke tests on macOS and Ubuntu
-with Python 3.11.
+with Python 3.11. Separate Ubuntu jobs test, build and lint the
+frontend and run the simulated Docker service smoke checks.
 
 ## Security and Limitations
 
@@ -566,12 +615,11 @@ matching rather than semantic retrieval.
 - [x] Phase 1: Core Agent Runtime
 - [x] Phase 2: MCP and Dynamic Skills
 - [x] Phase 3: Context Engineering
-- [ ] Phase 4: Memory and Checkpoint Recovery
-- [ ] Phase 5: Coding Agent
-- [ ] Phase 6: Career Agent
-- [ ] Phase 7: Multi-Agent Orchestration
-- [ ] Phase 8: Evaluation and Observability
-- [ ] Phase 9: Open-Source Release
+- [x] Phase 4: Persistent Execution and Checkpoint Recovery
+- [x] Phase 5: Coding Agent
+- [x] Phase 6: Multi-Agent Orchestration
+- [x] Phase 7: Local Service, Dashboard and Workflow Evaluation
+- [ ] v0.7.0 Release
 
 ## License
 

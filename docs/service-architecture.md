@@ -365,6 +365,33 @@ isolation. Logs and responses must not expose token values, raw exceptions
 or sensitive host paths. In-memory task, approval and event histories do
 not survive service restart.
 
+### Phase 7.9: simulated service evaluation
+
+After installing the service extra and building `web/dist`, run
+`python scripts/eval_service.py --trials 10 --web-dist web/dist --output-dir /tmp/devagent-service-evaluation`.
+The output directory must be new. Each trial creates its own temporary
+workspace and simulated service, then exercises approve, deny or cancel via
+the ASGI API. It checks the source remains unchanged, the approval outcome,
+terminal status, event order and `Last-Event-ID` replay. No model or real
+coding runtime is used.
+
+`results.csv` contains one row per scenario and trial, including failed rows
+with a diagnostic type. Its columns are `scenario`, `passed`, `status`,
+`create_ms`, `workflow_ms`, `approval_count`, `event_count`,
+`source_unchanged`, `sse_replay_verified`, `diagnostic` and `trial`; unknown
+values are empty. `summary.json` contains `mode`, `total_runs`, `passed_runs`,
+`failed_runs`, `workflow_success_rate`, `latency_sample_count`,
+`create_latency_ms`, `workflow_latency_ms`, `source_unchanged_runs`,
+`sse_replay_verified_runs`, `scenario_results` and `trials_per_scenario`.
+Each latency distribution contains `mean`, `p50` and `p95`, with `null`
+values when no successful samples are available.
+Only successful samples contribute to latency statistics; P95 is calculated
+by nearest rank. Create latency spans the task POST until its response;
+workflow latency spans that POST through terminal-state polling and excludes
+subsequent SSE verification. These in-process ASGI measurements are not
+internet latency, browser rendering or model repair performance.
+A simulated workflow success is not evidence of a verified code repair.
+
 ## 11. Persistence
 
 Existing persistent runtime components should be reused where
