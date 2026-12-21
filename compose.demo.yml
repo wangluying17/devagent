@@ -1,0 +1,49 @@
+
+name: devagent-demo
+
+services:
+  demo:
+    build:
+      context: .
+      dockerfile: docker/service/Dockerfile
+
+    image: devagent-service-demo:local
+
+    ports:
+      - "127.0.0.1:8000:8000"
+
+    environment:
+      DEVAGENT_WORKSPACE_ROOT: /app/demo
+      DEVAGENT_WEB_DIST: /app/web/dist
+      DEVAGENT_SERVICE_ENABLE_RUNTIME: "0"
+
+    read_only: true
+
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+
+    cap_drop:
+      - ALL
+
+    security_opt:
+      - no-new-privileges:true
+
+    pids_limit: 128
+    mem_limit: 768m
+    cpus: 1.0
+
+    init: true
+    restart: "no"
+
+    stop_grace_period: 30s
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).close()"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s

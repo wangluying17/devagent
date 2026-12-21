@@ -267,3 +267,14 @@ __marimo__/
 *.sqlite3-wal
 *.sqlite3-shm
 takeover-approval*.json
+
+# local secrets, dependencies and evaluation output
+node_modules/
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+/evaluation-results/
+/evaluation_results/
+/devagent-evaluations/

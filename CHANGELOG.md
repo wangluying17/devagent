@@ -1,3 +1,44 @@
+# Changelog
+
+All notable changes to DevAgent are documented here.
+
+## [0.7.0]
+
+### Added
+
+- FastAPI application factories with disabled, simulated and explicitly
+  enabled coding runtime modes.
+- Bounded background task queue, cooperative cancellation and in-memory
+  task lifecycle tracking.
+- Server-sent task and approval events with replay, bounded history,
+  heartbeats and reconnect support.
+- Human approval API for patch and test operations, including bounded
+  previews, expiration and single-use decisions.
+- Opt-in coding runtime integration with workspace validation, model-data
+  consent and the existing approval-gated repair and Docker test workflow.
+- React dashboard for task status, approval decisions and live events.
+- Single-origin local dashboard deployment and a simulated Docker Compose
+  demo with a non-root user and read-only root filesystem.
+- Offline ASGI workflow evaluation for simulated approval, denial and
+  cancellation, including source-integrity and event-replay checks.
+
+### Security
+
+- Runtime `/api/v1` requests require a configured Bearer Token. Local host
+  and origin checks, workspace restrictions and bounded request bodies
+  provide additional application-level safeguards.
+- The simulated demo does not invoke a model, apply patches or run tests.
+
+### Limitations
+
+- The service is intended for trusted local, single-user use; it does not
+  provide production multi-tenant security or operating-system isolation.
+- Service tasks, approvals and events are held in memory and lost on
+  restart. Already-started external operations cannot be forcibly stopped
+  or automatically rolled back.
+- Simulated ASGI evaluation does not measure real model repair, browser or
+  network performance and does not establish verified code repair.
+
 ## [0.6.0]
 
 ### Added
@@ -60,9 +101,6 @@
 - No durable recovery of coding repair executions.
 - Limited synthetic benchmark coverage.
 
-# Changelog
-
-All notable changes to DevAgent are documented here.
 ## [0.4.0]
 
 ### Added
