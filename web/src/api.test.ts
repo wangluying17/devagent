@@ -12,6 +12,8 @@ import {
   createTask,
   createSseParser,
   decideApproval,
+  getHealth,
+  getTask,
   listApprovals,
   listTasks,
   reconnectDelay,
@@ -142,6 +144,37 @@ describe('API client', () => {
     ).toBe('Bearer synthetic-token')
 
     expect(url).not.toContain('synthetic-token')
+  })
+
+  it('keeps health, task, approval and event requests on the same origin', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (url: string) => (
+      url.endsWith('/events')
+        ? new Response('', { headers: { 'Content-Type': 'text/event-stream' } })
+        : new Response('{}')
+    ))
+    vi.stubGlobal('fetch', fetchMock)
+    const token = 'synthetic-token'
+    const approval = {
+      approval_id: 'approval-1', task_id: 'task-1', operation: 'apply_patch',
+      state: 'pending', operation_digest: 'a'.repeat(64), preview: 'Synthetic patch',
+      expires_at: '2027-01-01T00:00:00Z',
+    }
+    await getHealth(token)
+    await listTasks(token)
+    await getTask(token, 'task-1')
+    await createTask(token, { task: 'test', workspace: '.', editable_files: ['code.py'],
+      strategy: 'single', max_attempts: 1, allow_model_data: false })
+    await listApprovals(token, 'task-1')
+    await decideApproval(token, approval, 'deny')
+    await cancelTask(token, 'task-1')
+    await streamTaskEvents(token, 'task-1', 1, new AbortController().signal, vi.fn())
+
+    expect(fetchMock).toHaveBeenCalledTimes(8)
+    for (const [url, options] of fetchMock.mock.calls) {
+      expect(url).toMatch(/^\/(?!\/)/)
+      expect(url).not.toContain(token)
+      expect(options.headers.get('Authorization')).toBe(`Bearer ${token}`)
+    }
   })
 
   it('binds approval decisions to the actual digest', async () => {

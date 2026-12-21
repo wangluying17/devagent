@@ -334,6 +334,64 @@ devagent "Analyze resume and job description matching" \
 The career example uses fictional candidate profiles and
 job descriptions.
 
+## Local Service Dashboard
+
+The Compose demo builds the dashboard and starts a simulated service on
+`http://127.0.0.1:8000`. It does not call a model, apply a real patch, or
+run tests. Approvals in the demo are simulated and require explicit input.
+
+```bash
+docker compose --env-file /dev/null -f compose.demo.yml up --build -d
+docker compose --env-file /dev/null -f compose.demo.yml down
+```
+
+If Docker Hub is unreachable, build with the official AWS Public ECR copies
+of the same base images, then start the built demo:
+
+```bash
+docker compose --env-file /dev/null -f compose.demo.yml build \
+  --build-arg NODE_BASE_IMAGE=public.ecr.aws/docker/library/node:22-bookworm-slim \
+  --build-arg PYTHON_BASE_IMAGE=public.ecr.aws/docker/library/python:3.11-slim
+docker compose --env-file /dev/null -f compose.demo.yml up -d --wait --wait-timeout 90
+```
+
+The demo container runs as a non-root user, with a read-only root filesystem,
+bounded resources and no host Docker socket or real workspace mount. Task,
+approval and event state is held in memory and is lost on restart.
+
+To run the dashboard with the real coding runtime locally, install the
+service extra, build the frontend with Node.js 22 and npm 11.21.2, and use
+a dedicated workspace outside the service source and dashboard directories:
+
+```bash
+python -m pip install -e ".[service]"
+cd web
+npm ci --include=optional
+npm run build
+cd ..
+export DEVAGENT_WORKSPACE_ROOT=/absolute/path/to/a/dedicated/workspace
+export DEVAGENT_SERVICE_ENABLE_RUNTIME=1
+read -rs DEVAGENT_SERVICE_TOKEN
+export DEVAGENT_SERVICE_TOKEN
+python -m devagent.service.deployment --mode runtime
+```
+
+Enter a strong token of at least 32 non-space printable ASCII characters at the
+`read` prompt. Runtime requests under `/api/v1` require this Bearer Token;
+the dashboard keeps it in memory and sends it in the Authorization header.
+Do not place the token in a URL or commit it to the repository. The user
+must also explicitly consent to sending task text, selected source and
+bounded test feedback to the configured provider. Approved writes and
+Docker test execution still require individual human approvals.
+
+The service is intended for trusted local, single-user use, not production
+multi-tenant deployment. Loopback binding, Origin checks and workspace path
+checks do not provide operating-system isolation or prevent other local
+processes from modifying files. Keep the workspace free of credentials:
+the conservative approval-preview filter cannot recognize every secret.
+Real runtime operations cannot be automatically rolled back or forcibly
+cancelled after they start. See [Service Architecture](docs/service-architecture.md).
+
 ## Autonomous Coding Repair
 
 DevAgent supports bounded Python code repair with

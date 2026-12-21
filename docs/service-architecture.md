@@ -324,6 +324,47 @@ Credentials remain outside task payloads and execution events.
 Externally exposed deployments require additional authentication,
 authorization, transport security, and isolation controls.
 
+### Phase 7.8: local dashboard deployment
+
+The built dashboard and API can be served by one local process. Build the
+frontend with Node.js 22 and npm 11.21.2 (`npm ci --include=optional`, then
+`npm run build` in `web/`), install the Python `service` extra, and run
+`python -m devagent.service.deployment --mode runtime` with an explicit
+workspace root, runtime enablement and service token. The deployment process
+binds to `127.0.0.1:8000`; its workspace must not overlap the built assets
+or service code, including through resolved symlinks.
+
+`create_demo_web_app()` enables only the existing simulated approval
+executor. The supplied Compose demo can be started and stopped with:
+
+```bash
+docker compose --env-file /dev/null -f compose.demo.yml up --build -d
+docker compose --env-file /dev/null -f compose.demo.yml down
+```
+
+When Docker Hub is unreachable, the `NODE_BASE_IMAGE` and
+`PYTHON_BASE_IMAGE` build arguments can select the official AWS Public ECR
+`docker/library/node:22-bookworm-slim` and `docker/library/python:3.11-slim`
+images. See the README for the complete build command. The defaults remain
+the Docker Hub images.
+
+The demo container is non-root, has a read-only root filesystem, binds its
+port to host loopback and has bounded resources. It has no host Docker
+socket, real workspace mount or model credentials, and does not perform
+real repair or test execution. It remains distinct from the opt-in runtime.
+
+The deployment guard accepts only local Host and HTTP Origin values for
+port 8000, limits request bodies to 64 KiB including streamed bodies, and
+times out slow request bodies. It adds same-origin CSP and other response
+headers without buffering SSE. Vite development keeps its separate local
+proxy configuration. Origin checks protect the local browser boundary;
+they are not authentication. Runtime `/api/v1` routes continue to require
+the Bearer Token and `allow_model_data` consent. Neither local path checks
+nor this token provide production multi-tenant or operating-system
+isolation. Logs and responses must not expose token values, raw exceptions
+or sensitive host paths. In-memory task, approval and event histories do
+not survive service restart.
+
 ## 11. Persistence
 
 Existing persistent runtime components should be reused where

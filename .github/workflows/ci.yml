@@ -45,7 +45,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          run: python -m pip install -e ".[dev,service]"
+          python -m pip install -e ".[dev,service]"
 
       - name: Check dependencies
         run: python -m pip check
@@ -78,3 +78,67 @@ jobs:
           devagent state inspect --help
           devagent state answer --help
           devagent state resume --help
+
+  frontend:
+    name: Frontend tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install npm and dependencies
+        run: |
+          npm install --global npm@11.21.2
+          npm ci --include=optional
+      - name: Test
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Lint
+        run: npm run lint
+
+  docker-demo:
+    name: Docker demo smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and start simulated service
+        run: docker compose --env-file /dev/null -f compose.demo.yml up --build --detach
+      - name: Check service, dashboard and isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in {1..60}; do
+            if curl --fail --silent http://127.0.0.1:8000/health > /tmp/devagent-health.json; then
+              break
+            fi
+            sleep 1
+          done
+          python -c 'import json; d=json.load(open("/tmp/devagent-health.json")); assert d["status"] == "ok" and d["execution_mode"] == "simulated"'
+          curl --fail --silent http://127.0.0.1:8000/ > /tmp/devagent-index.html
+          asset=$(python -c 'import re; s=open("/tmp/devagent-index.html").read(); m=re.search(r"(?:src|href)=[\"\x27](/assets/[^\"\x27]+)", s); assert m; print(m.group(1))')
+          curl --fail --silent "http://127.0.0.1:8000${asset}" > /dev/null
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' -H 'Host: attacker.example' http://127.0.0.1:8000/health)" = 400
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' -H 'Origin: http://attacker.example' -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8000/api/v1/tasks)" = 403
+          container=$(docker compose --env-file /dev/null -f compose.demo.yml ps -q demo)
+          test -n "$container"
+          test "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' "$container")" = true
+          test "$(docker compose --env-file /dev/null -f compose.demo.yml exec -T demo id -u)" != 0
+      - name: Stop simulated service
+        if: always()
+        run: docker compose --env-file /dev/null -f compose.demo.yml down --volumes --remove-orphans
